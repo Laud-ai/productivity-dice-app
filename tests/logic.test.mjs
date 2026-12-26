@@ -80,21 +80,22 @@ test("makeRoll logs all fields", () => {
     timestampIso: "2026-12-26T00:19:05.000Z",
     lisbonTime: "00:19:05",
     lisbonDate: "2026-12-26",
-    outcome: null,
+    outcome: "followed",
     updatedAt: "2026-12-26T00:19:05.000Z",
+    treeId: "id-1",
+    parentId: null,
+    branchType: "root",
+    mode: "question",
   });
 });
 
-test("outcome tagging toggles and validates", () => {
+test("legacy outcome helper still validates, new rolls default to followed", () => {
   assert.deepEqual([...OUTCOMES], ["followed", "rerolled", "negotiated"]);
   const r = makeRoll("q", 5);
-  const a = toggleOutcome(r, "followed");
-  assert.equal(a.outcome, "followed");
-  assert.equal(r.outcome, null); // original untouched
-  const b = toggleOutcome(a, "negotiated");
+  assert.equal(r.outcome, "followed");
+  const b = toggleOutcome(r, "negotiated");
   assert.equal(b.outcome, "negotiated");
-  const c = toggleOutcome(b, "negotiated");
-  assert.equal(c.outcome, null);
+  assert.equal(r.outcome, "followed"); // original untouched
   assert.throws(() => toggleOutcome(r, "maybe"));
 });
 
@@ -447,10 +448,10 @@ test("Markdown export covers rolls by chain, lists, and local NP closes only", (
   };
   const md = exportMarkdown(st);
   assert.ok(md.includes("## Dice rolls"));
-  assert.ok(md.includes("Chain 1 (10:00:00 to 10:05:00 Lisbon, 2 rolls)"));
+  assert.ok(md.includes("## Dice rolls (choice trees)"));
   assert.ok(md.includes("- 10:00:00 | 6 (absolutely) | Plan the day?"));
-  assert.ok(md.includes("- 10:05:00 | 5 (yes) | Start work block? | followed"));
-  assert.ok(md.includes("Chain 2 (12:00:00 Lisbon, 1 roll)"));
+  assert.ok(md.includes("- 10:05:00 | 5 (yes) | Start work block?"));
+  assert.ok(md.includes("Later question?"));
   assert.ok(md.includes("### Topic A"));
   assert.ok(md.includes("- item one"));
   assert.ok(md.includes("- 2026-01-11 | HOLD, III | note"));
@@ -567,7 +568,7 @@ test("mergeSyncState: NP closes merge by date, newer wins, imported NP history k
   assert.deepEqual(m.npCloses.map((c) => c.date + ":" + c.verdict), ["2026-01-01:UP", "2026-01-02:DOWN", "2026-01-03:UP"]);
   assert.equal(m.importedNp.entries.length, 8);
   const doc = toSyncDoc(m);
-  assert.deepEqual(Object.keys(doc), ["version", "updatedAt", "rolls", "deletedRollIds", "lists", "deletedListIds", "npLogs", "deletedNpLogDates"]);
+  assert.deepEqual(Object.keys(doc), ["version", "updatedAt", "rolls", "deletedRollIds", "lists", "deletedListIds", "npLogs", "deletedNpLogDates", "listPicks", "deletedListPickIds", "savedTrees", "deletedSavedTreeIds"]);
   assert.equal(doc.npLogs.length, 3);
 });
 
@@ -709,4 +710,176 @@ test("pullNpHistory: returns seed, handles 404", async () => {
   assert.equal(r.seed.entries.length, 8);
   const none = await pullNpHistory(CFG, mockGithub().fetchImpl);
   assert.equal(none.found, false);
+});
+
+// ---- V2 ----
+import {
+  makeVersusRoll, versusWinner, versusWinnerText, placeInTree, buildChoiceTrees,
+  toggleFail, isFail, failSummary, makeListPick, addListPick, deleteListPick,
+  templateFromTree, saveTemplate, deleteSavedTree, upDayTrees, mergeSyncState as mergeV2,
+} from "../logic.js";
+
+function v2roll(id, q, iso, extra = {}) {
+  const r = makeRoll(q, 4, new Date(iso), id);
+  return { ...r, ...extra };
+}
+
+test("V2 choice trees: root, lower branch, side branch and nested display", () => {
+  const root = placeInTree(v2roll("r1", "Root?", "2026-01-05T10:00:00Z"), "root", null);
+  assert.equal(root.treeId, "r1");
+  assert.equal(root.parentId, null);
+  assert.equal(root.branchType, "root");
+  const child = placeInTree(v2roll("c1", "Lower?", "2026-01-05T10:01:00Z"), "child", root);
+  assert.deepEqual([child.treeId, child.parentId, child.branchType], ["r1", "r1", "child"]);
+  const grand = placeInTree(v2roll("g1", "Deeper?", "2026-01-05T10:02:00Z"), "child", child);
+  assert.deepEqual([grand.treeId, grand.parentId, grand.branchType], ["r1", "c1", "child"]);
+  const side = placeInTree(v2roll("s1", "Side?", "2026-01-05T10:03:00Z"), "sibling", child);
+  assert.deepEqual([side.treeId, side.parentId, side.branchType], ["r1", "r1", "sibling"]);
+  const other = placeInTree(v2roll("r2", "Another tree?", "2026-01-05T11:00:00Z"), "root", null);
+
+  const trees = buildChoiceTrees([root, child, grand, side, other]);
+  assert.equal(trees.length, 2);
+  assert.equal(trees[0].treeId, "r2", "newest tree first");
+  const t = trees[1];
+  assert.deepEqual(t.nodes.map((n) => n.roll.id), ["r1", "c1", "g1", "s1"]);
+  assert.deepEqual(t.nodes.map((n) => n.depth), [0, 1, 2, 1]);
+});
+
+test("V2 backward compatibility: legacy rolls with outcome and no tree fields", () => {
+  const legacy = [
+    { id: "L1", question: "Old one?", roll: 5, timestampIso: "2026-01-05T10:00:00.000Z", lisbonDate: "2026-01-05", lisbonTime: "10:00:00", outcome: "negotiated" },
+    { id: "L2", question: "Old two?", roll: 2, timestampIso: "2026-01-05T10:05:00.000Z", lisbonDate: "2026-01-05", lisbonTime: "10:05:00", outcome: null },
+    { id: "L3", question: "Old three?", roll: 6, timestampIso: "2026-01-05T10:06:00.000Z", lisbonDate: "2026-01-05", lisbonTime: "10:06:00", outcome: "rerolled" },
+  ];
+  const s = normalizeState({ rolls: legacy, lists: [] });
+  assert.equal(s.rolls.length, 3);
+  for (const r of s.rolls) {
+    assert.equal(r.treeId, r.id);
+    assert.equal(r.parentId, null);
+    assert.equal(r.branchType, "root");
+    assert.equal(r.mode, "question");
+  }
+  assert.equal(s.rolls[0].outcome, "negotiated", "legacy outcome kept");
+  assert.equal(s.rolls[1].outcome, "followed", "null outcome reads as followed");
+  const trees = buildChoiceTrees(s.rolls);
+  assert.equal(trees.length, 3, "each legacy roll is its own single-node tree");
+  const f = failSummary(s.rolls);
+  assert.deepEqual([f.total, f.fails, f.followed], [3, 0, 3]);
+  const merged = mergeV2(s, { rolls: legacy });
+  assert.equal(merged.rolls.length, 3);
+  assert.deepEqual(merged.listPicks, []);
+  assert.deepEqual(merged.savedTrees, []);
+  assert.equal(validateImport({ rolls: legacy }).ok, true);
+});
+
+test("V2 FAIL toggle switches followed and fail, updates updatedAt, syncs", () => {
+  const r = makeRoll("Did it?", 3, new Date("2026-01-05T10:00:00Z"), "f1");
+  assert.equal(r.outcome, "followed");
+  const failed = toggleFail(r, new Date("2026-01-05T12:00:00Z"));
+  assert.equal(failed.outcome, "fail");
+  assert.equal(failed.updatedAt, "2026-01-05T12:00:00.000Z");
+  assert.equal(isFail(failed), true);
+  assert.equal(toggleFail(failed).outcome, "followed");
+  const legacyFail = toggleFail({ ...r, outcome: "negotiated" });
+  assert.equal(legacyFail.outcome, "fail");
+
+  // Sync: the newer FAIL state wins over an older followed copy.
+  const local = { ...emptyState(), rolls: [failed] };
+  const remote = { rolls: [{ ...r, outcome: "followed" }] };
+  assert.equal(mergeV2(local, remote).rolls[0].outcome, "fail");
+  const sum = failSummary([failed, r, { ...r, id: "x", outcome: null }]);
+  assert.deepEqual([sum.total, sum.fails, sum.followed], [3, 1, 2]);
+});
+
+test("V2 versus mode: option A wins on 4-6, option B wins on 1-3", () => {
+  for (let n = 1; n <= 6; n++) assert.equal(versusWinner(n), n >= 4 ? "A" : "B");
+  const v = makeVersusRoll(" Tea ", "Coffee", 2, new Date("2026-01-05T10:00:00Z"), "v1");
+  assert.equal(v.mode, "versus");
+  assert.equal(v.optionA, "Tea");
+  assert.equal(v.optionB, "Coffee");
+  assert.equal(v.question, "Tea vs Coffee");
+  assert.equal(v.outcome, "followed");
+  assert.equal(versusWinnerText(v), "Option B wins: Coffee");
+  assert.equal(versusWinnerText({ ...v, roll: 6 }), "Option A wins: Tea");
+  const s = normalizeState({ rolls: [v] });
+  assert.equal(s.rolls[0].mode, "versus");
+  assert.equal(s.rolls[0].optionA, "Tea");
+});
+
+test("V2 list picks: log single and all, merge, tombstones, older remote without listPicks", () => {
+  let s = addList(emptyState(), "Chores", "L1");
+  s = addItems(s, "L1", ["Dishes", "Laundry"]);
+  const pick = pickFromList(s.lists, "L1");
+  s = addListPick(s, makeListPick(pick, "single", new Date("2026-01-05T10:00:00Z"), "p1"));
+  const all = pickFromAll(s.lists);
+  s = addListPick(s, makeListPick(all, "all", new Date("2026-01-05T10:01:00Z"), "p2"));
+  assert.deepEqual(s.listPicks.map((p) => p.source), ["all", "single"]);
+  assert.equal(s.listPicks[1].lisbonTime.length, 5);
+  assert.equal(s.listPicks[1].listName, "Chores");
+
+  const olderRemote = { version: 1, rolls: [], lists: [], npLogs: [] };
+  const m = mergeV2(s, olderRemote);
+  assert.equal(m.listPicks.length, 2, "older remote without listPicks keeps local picks");
+
+  const deleted = deleteListPick(s, "p1");
+  assert.equal(deleted.listPicks.length, 1);
+  const remoteWithP1 = { listPicks: s.listPicks };
+  assert.deepEqual(mergeV2(deleted, remoteWithP1).listPicks.map((p) => p.id), ["p2"]);
+  const doc = toSyncDoc(deleted);
+  assert.equal(doc.deletedListPickIds.length, 1);
+  assert.equal(exportBackupJson(deleted).listPicks.length, 1);
+});
+
+test("V2 saved trees: template from tree, UP-day detection, merge and tombstones", () => {
+  const root = placeInTree(v2roll("r1", "Plan the day?", "2026-01-08T10:00:00Z"), "root", null);
+  const child = placeInTree(v2roll("c1", "Start work block?", "2026-01-08T10:01:00Z"), "child", root);
+  const vs = placeInTree({ ...makeVersusRoll("Tea", "Coffee", 5, new Date("2026-01-08T10:02:00Z"), "v1") }, "sibling", child);
+  const later = placeInTree(v2roll("r9", "Hold day tree?", "2026-01-09T10:00:00Z"), "root", null);
+  const tree = buildChoiceTrees([root, child, vs, later]).find((t) => t.treeId === "r1");
+  const tpl = templateFromTree(tree, { fromUpDay: true }, new Date("2026-01-08T12:00:00Z"), "t1");
+  assert.equal(tpl.sourceTreeId, "r1");
+  assert.equal(tpl.sourceDate, "2026-01-08");
+  assert.equal(tpl.fromUpDay, true);
+  assert.deepEqual(tpl.questions.map((q) => q.text), ["Plan the day?", "Start work block?", "Tea vs Coffee"]);
+  assert.deepEqual(tpl.questions.map((q) => q.depth), [0, 1, 1]);
+  assert.equal(tpl.questions[2].mode, "versus");
+  assert.equal(tpl.questions[2].optionB, "Coffee");
+
+  let s = { ...emptyState(), rolls: [root, child, vs, later] };
+  s = saveTemplate(s, tpl);
+  assert.equal(s.savedTrees.length, 1);
+  assert.equal(saveTemplate(s, { ...tpl, id: "t2" }).savedTrees.length, 1, "same source tree saved once");
+
+  const ups = upDayTrees(s.rolls, fixtureEntries());
+  assert.deepEqual(ups.map((t) => t.treeId), ["r1"], "2026-01-08 is UP, 2026-01-09 is HOLD");
+  assert.deepEqual(upDayTrees(s.rolls, []), []);
+
+  const remote = { savedTrees: [] };
+  assert.equal(mergeV2(s, remote).savedTrees.length, 1);
+  const del = deleteSavedTree(s, "t1");
+  assert.equal(del.savedTrees.length, 0);
+  assert.equal(mergeV2(del, { savedTrees: [tpl] }).savedTrees.length, 0, "deleted template does not come back");
+});
+
+test("V2 Markdown export: choice trees, versus, FAIL badge, list picks, saved trees", () => {
+  const root = placeInTree(v2roll("r1", "Plan the day?", "2026-01-08T10:00:00Z"), "root", null);
+  const child = placeInTree({ ...v2roll("c1", "Start work block?", "2026-01-08T10:01:00Z"), outcome: "fail" }, "child", root);
+  const vs = placeInTree(makeVersusRoll("Tea", "Coffee", 5, new Date("2026-01-08T10:02:00Z"), "v1"), "sibling", child);
+  const tree = buildChoiceTrees([root, child, vs])[0];
+  const st = {
+    ...emptyState(),
+    rolls: [root, child, vs],
+    listPicks: [{ id: "p1", listId: "L", listName: "Chores", itemId: "i", text: "Dishes", timestampIso: "2026-01-08T09:00:00Z", lisbonDate: "2026-01-08", lisbonTime: "09:00", source: "all", updatedAt: "2026-01-08T09:00:00Z" }],
+    savedTrees: [templateFromTree(tree, {}, new Date("2026-01-08T12:00:00Z"), "t1")],
+  };
+  const md = exportMarkdown(st);
+  assert.ok(md.includes("## Dice rolls (choice trees)"));
+  assert.ok(md.includes("Tree 1 (3 rolls)"));
+  assert.ok(md.includes("  - 10:01:00 | 4 (yes but barely) | Start work block? | FAIL"));
+  assert.ok(md.includes("[side branch] Tea vs Coffee [versus: Option A wins: Tea]"));
+  assert.ok(md.includes("Rolls followed: 2 of 3. FAIL: 1."));
+  assert.ok(md.includes("- 2026-01-08 09:00 | Dishes | Chores | all"));
+  assert.ok(md.includes("## Reusable choice trees"));
+  assert.ok(!md.includes("Chain"));
+  assert.ok(!md.includes(String.fromCharCode(0x2014)) && !md.includes("&" + "mdash;"));
 });

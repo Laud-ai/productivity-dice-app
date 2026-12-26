@@ -23,11 +23,32 @@
     <!-- TAB 1: ROLL -->
     <section id="tab-roll" class="tab" aria-labelledby="screen-title">
       <form id="roll-form" class="ask" autocomplete="off">
-        <label for="question" class="sr-only">Your question</label>
-        <div class="input-wrap">
-          <input id="question" name="question" type="text" enterkeyhint="go" maxlength="300"
-                 placeholder="Type a yes or no question" autocapitalize="sentences">
-          <button type="button" id="clear-question" class="icon-btn" aria-label="Clear question" hidden>&times;</button>
+        <div class="segmented" role="group" aria-label="Roll mode" id="mode-switch">
+          <button type="button" class="seg active" data-mode="question" aria-pressed="true">Question</button>
+          <button type="button" class="seg" data-mode="versus" aria-pressed="false">Versus</button>
+        </div>
+        <div id="question-fields">
+          <label for="question" class="sr-only">Your question</label>
+          <div class="input-wrap">
+            <input id="question" name="question" type="text" enterkeyhint="go" maxlength="300"
+                   placeholder="Type a yes or no question" autocapitalize="sentences">
+            <button type="button" id="clear-question" class="icon-btn" aria-label="Clear question" hidden>&times;</button>
+          </div>
+        </div>
+        <div id="versus-fields" hidden>
+          <label class="small muted" for="option-a">Option A (wins on 4-6)</label>
+          <input id="option-a" type="text" maxlength="150" placeholder="Option A" autocapitalize="sentences">
+          <label class="small muted" for="option-b">Option B (wins on 1-3)</label>
+          <input id="option-b" type="text" maxlength="150" placeholder="Option B" autocapitalize="sentences">
+        </div>
+        <div class="segmented branch-switch" role="group" aria-label="Where this roll goes in the choice tree" id="branch-switch">
+          <button type="button" class="seg active" data-branch="root" aria-pressed="true">New tree</button>
+          <button type="button" class="seg" data-branch="child" aria-pressed="false">Lower branch</button>
+          <button type="button" class="seg" data-branch="sibling" aria-pressed="false">Side branch</button>
+        </div>
+        <div id="branch-target-wrap" class="branch-target" hidden>
+          <label class="small muted" for="branch-target" id="branch-target-label">Branch from</label>
+          <select id="branch-target"></select>
         </div>
         <button type="submit" id="roll-btn" class="btn primary big">
           <span class="die-face" id="roll-die" aria-hidden="true">?</span>
@@ -45,7 +66,11 @@
             <div class="result-time muted" id="result-time"></div>
           </div>
         </div>
-        <div class="tags" id="result-tags" role="group" aria-label="Outcome tag (optional)"></div>
+        <div class="result-winner" id="result-winner" hidden></div>
+        <div class="result-actions">
+          <span class="fail-badge" id="result-fail-badge" hidden>FAIL</span>
+          <button type="button" class="btn small-btn fail-btn" id="result-fail" aria-pressed="false">FAIL</button>
+        </div>
       </article>
 
       <details class="scale">
@@ -63,11 +88,11 @@
 
       <section class="history" aria-labelledby="history-title">
         <div class="section-head">
-          <h2 id="history-title">Recent rolls</h2>
+          <h2 id="history-title">Choice trees</h2>
           <span class="muted small" id="roll-count"></span>
         </div>
         <ul id="history-list" class="history-list"></ul>
-        <p id="history-empty" class="empty">No rolls yet. Your rolls will be logged here with the Lisbon time.</p>
+        <p id="history-empty" class="empty">No rolls yet. Each roll starts a choice tree. Use + Lower or + Side on a roll to branch from it.</p>
       </section>
     </section>
 
@@ -93,6 +118,15 @@
 
       <div id="lists"></div>
       <p id="lists-empty" class="empty">No lists yet. Create a list for a topic, then add tasks or items to it. Nothing is prefilled.</p>
+
+      <section class="card" id="recent-picks-card" aria-labelledby="recent-picks-title">
+        <div class="section-head">
+          <h2 id="recent-picks-title">Recent picks</h2>
+          <span class="muted small" id="pick-count"></span>
+        </div>
+        <ul id="recent-picks" class="pick-log"></ul>
+        <p id="recent-picks-empty" class="empty">No picks yet. Tap Pick random on a list, or Pick from ALL lists, and the pick is logged here.</p>
+      </section>
     </section>
 
     <!-- TAB 3: NP & INSIGHTS -->
@@ -153,14 +187,20 @@
       </div>
 
       <div class="card">
-        <h2>Question chains</h2>
-        <p class="muted small">Rolls made within 15 minutes of each other are grouped into one chain automatically.</p>
-        <div id="np-chains"></div>
+        <h2>Following the die</h2>
+        <div id="fail-summary"></div>
       </div>
 
       <div class="card">
-        <h2>UP-day question order</h2>
-        <div id="np-patterns"></div>
+        <h2>UP-day choice trees</h2>
+        <p class="muted small">Choice trees with rolls on a day closed as UP. Save one to reuse its question sequence.</p>
+        <div id="up-trees"></div>
+      </div>
+
+      <div class="card">
+        <h2>Reusable choice trees</h2>
+        <p class="muted small">Saved question sequences. Tap Load Q1 or any step to put it in the Roll input.</p>
+        <div id="saved-trees"></div>
       </div>
 
       <div class="card">

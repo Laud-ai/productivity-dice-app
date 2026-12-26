@@ -38,6 +38,21 @@ import {
   buildChartModel,
   deleteRoll,
   parseImportJson,
+  makeVersusRoll,
+  placeInTree,
+  toggleFail,
+  isFail,
+  failSummary,
+  versusWinner,
+  versusWinnerText,
+  buildChoiceTrees,
+  templateFromTree,
+  saveTemplate,
+  deleteSavedTree,
+  upDayTrees,
+  makeListPick,
+  addListPick,
+  deleteListPick,
 } from "./logic.js";
 import {
   SYNC_STORAGE_KEY,
@@ -136,16 +151,107 @@ $("#roll-form").addEventListener("submit", (e) => {
   doRoll();
 });
 
+// ---------- Roll modes and branching ----------
+let rollMode = "question";
+let branchMode = "root";
+let branchTargetId = null;
+
+function setRollMode(mode) {
+  rollMode = mode === "versus" ? "versus" : "question";
+  for (const b of document.querySelectorAll("#mode-switch .seg")) {
+    const on = b.dataset.mode === rollMode;
+    b.classList.toggle("active", on);
+    b.setAttribute("aria-pressed", String(on));
+  }
+  $("#question-fields").hidden = rollMode !== "question";
+  $("#versus-fields").hidden = rollMode !== "versus";
+}
+
+for (const b of document.querySelectorAll("#mode-switch .seg")) {
+  b.addEventListener("click", () => {
+    setRollMode(b.dataset.mode);
+    (rollMode === "versus" ? $("#option-a") : questionInput).focus();
+  });
+}
+
+function rollPreview(r) {
+  const q = r.question || "(no question)";
+  return r.roll + " | " + (q.length > 42 ? q.slice(0, 41) + "..." : q) + " | " + r.lisbonDate + " " + r.lisbonTime.slice(0, 5);
+}
+
+function fillBranchTargets() {
+  const sel = $("#branch-target");
+  const rolls = [...state.rolls].sort((a, b) => String(b.timestampIso).localeCompare(String(a.timestampIso))).slice(0, 60);
+  sel.replaceChildren();
+  for (const r of rolls) {
+    const o = document.createElement("option");
+    o.value = r.id;
+    o.textContent = rollPreview(r);
+    sel.appendChild(o);
+  }
+  if (!branchTargetId || !rolls.some((r) => r.id === branchTargetId)) branchTargetId = rolls.length ? rolls[0].id : null;
+  if (branchTargetId) sel.value = branchTargetId;
+}
+
+function setBranch(mode, targetId) {
+  branchMode = ["child", "sibling"].includes(mode) ? mode : "root";
+  if (targetId) branchTargetId = targetId;
+  for (const b of document.querySelectorAll("#branch-switch .seg")) {
+    const on = b.dataset.branch === branchMode;
+    b.classList.toggle("active", on);
+    b.setAttribute("aria-pressed", String(on));
+  }
+  const wrap = $("#branch-target-wrap");
+  wrap.hidden = branchMode === "root";
+  if (branchMode !== "root") {
+    fillBranchTargets();
+    $("#branch-target-label").textContent = branchMode === "child" ? "Lower branch of" : "Side branch of";
+  }
+}
+
+for (const b of document.querySelectorAll("#branch-switch .seg")) {
+  b.addEventListener("click", () => {
+    if (b.dataset.branch !== "root" && !state.rolls.length) {
+      $("#roll-hint").textContent = "Roll once first, then branch from it.";
+      return;
+    }
+    setBranch(b.dataset.branch, b.dataset.branch === "root" ? null : undefined);
+  });
+}
+
+$("#branch-target").addEventListener("change", (e) => { branchTargetId = e.target.value; });
+
+function startBranch(rollId, mode) {
+  showTab("roll");
+  setBranch(mode, rollId);
+  window.scrollTo(0, 0);
+  (rollMode === "versus" ? $("#option-a") : questionInput).focus();
+}
+
 function doRoll() {
-  const q = questionInput.value.trim();
   const hint = $("#roll-hint");
-  if (!q) {
-    hint.textContent = "Type a question first.";
-    questionInput.focus();
-    return;
+  let entry;
+  if (rollMode === "versus") {
+    const a = $("#option-a").value.trim();
+    const b = $("#option-b").value.trim();
+    if (!a || !b) {
+      hint.textContent = "Type both options first.";
+      (a ? $("#option-b") : $("#option-a")).focus();
+      return;
+    }
+    entry = makeVersusRoll(a, b, rollD6());
+  } else {
+    const q = questionInput.value.trim();
+    if (!q) {
+      hint.textContent = "Type a question first.";
+      questionInput.focus();
+      return;
+    }
+    entry = makeRoll(q, rollD6());
   }
   hint.textContent = "";
-  const entry = makeRoll(q, rollD6());
+  const target = branchMode !== "root" ? state.rolls.find((r) => r.id === branchTargetId) : null;
+  entry = placeInTree(entry, target ? branchMode : "root", target);
   state.rolls.unshift(entry);
   latestId = entry.id;
   save();
@@ -159,98 +265,247 @@ function doRoll() {
   renderResult(entry, true);
   renderHistory();
   questionInput.value = "";
+  $("#option-a").value = "";
+  $("#option-b").value = "";
   syncClear();
+  // Stay on the same branch target so several branches from one roll are easy.
+  if (branchMode !== "root") fillBranchTargets();
 }
 
-function tagButtons(entry, compact) {
-  const wrap = el("div", "tags" + (compact ? " compact" : ""));
-  wrap.setAttribute("role", "group");
-  wrap.setAttribute("aria-label", "Outcome tag (optional)");
-  for (const o of OUTCOMES) {
-    const b = el("button", "tag", o);
-    b.type = "button";
-    b.dataset.outcome = o;
-    b.setAttribute("aria-pressed", String(entry.outcome === o));
-    b.addEventListener("click", () => {
-      const i = state.rolls.findIndex((r) => r.id === entry.id);
-      if (i < 0) return;
-      state.rolls[i] = toggleOutcome(state.rolls[i], o);
-      save();
-      renderHistory();
-      const latest = state.rolls.find((r) => r.id === latestId);
-      if (latest) renderResult(latest, false);
-      else $("#result").hidden = true;
-    });
-    wrap.appendChild(b);
-  }
-  return wrap;
+function setFail(rollId) {
+  const i = state.rolls.findIndex((r) => r.id === rollId);
+  if (i < 0) return;
+  state.rolls[i] = toggleFail(state.rolls[i]);
+  save();
+  renderHistory();
+  const latest = state.rolls.find((r) => r.id === latestId);
+  if (latest) renderResult(latest, false);
+  renderNp();
+}
+
+function failButton(entry) {
+  const failed = isFail(entry);
+  const b = el("button", "btn small-btn fail-btn" + (failed ? " active" : ""), failed ? "Undo FAIL" : "FAIL");
+  b.type = "button";
+  b.setAttribute("aria-pressed", String(failed));
+  b.setAttribute("aria-label", (failed ? "Undo FAIL on: " : "Mark as FAIL: ") + entry.question);
+  b.addEventListener("click", () => setFail(entry.id));
+  return b;
 }
 
 function renderResult(entry, animate) {
   const card = $("#result");
   card.hidden = false;
-  card.className = "result " + tone(entry.roll) + (animate ? " pop" : "");
+  card.className = "result " + tone(entry.roll) + (animate ? " pop" : "") + (isFail(entry) ? " failed" : "");
   $("#result-num").textContent = String(entry.roll);
   $("#result-num").className = "result-num " + tone(entry.roll);
   $("#result-label").textContent = entry.label;
   $("#result-question").textContent = entry.question;
   $("#result-time").textContent = entry.lisbonDate + " " + entry.lisbonTime + " (Lisbon)";
-  const tags = $("#result-tags");
-  tags.replaceWith(tagButtons(entry, false));
-  $("#result").querySelector(".tags").id = "result-tags";
+  const win = $("#result-winner");
+  if (entry.mode === "versus") {
+    win.hidden = false;
+    win.textContent = versusWinnerText(entry);
+    win.className = "result-winner winner-" + versusWinner(entry.roll).toLowerCase();
+  } else {
+    win.hidden = true;
+  }
+  $("#result-fail-badge").hidden = !isFail(entry);
+  const fb = $("#result-fail");
+  const failed = isFail(entry);
+  fb.textContent = failed ? "Undo FAIL" : "FAIL";
+  fb.classList.toggle("active", failed);
+  fb.setAttribute("aria-pressed", String(failed));
+  fb.onclick = () => setFail(entry.id);
 }
 
 let pendingDelete = null;
+let pendingTemplate = null;
+
+function deleteButton(r) {
+  const del = el("button", "del-btn", pendingDelete === r.id ? "Delete?" : "\u00d7");
+  del.type = "button";
+  del.setAttribute("aria-label", pendingDelete === r.id ? "Confirm delete roll" : "Delete roll");
+  if (pendingDelete === r.id) del.classList.add("confirm");
+  del.addEventListener("click", () => {
+    if (pendingDelete === r.id) {
+      state = deleteRoll(state, r.id);
+      if (latestId === r.id) latestId = null;
+      if (branchTargetId === r.id) branchTargetId = null;
+      pendingDelete = null;
+      save();
+      if (!latestId) $("#result").hidden = true;
+      renderHistory();
+      if (branchMode !== "root") setBranch(state.rolls.length ? branchMode : "root");
+    } else {
+      pendingDelete = r.id;
+      renderHistory();
+      setTimeout(() => {
+        if (pendingDelete === r.id) {
+          pendingDelete = null;
+          renderHistory();
+        }
+      }, 3000);
+    }
+  });
+  return del;
+}
+
+function isTemplateSaved(treeId) {
+  return (state.savedTrees || []).some((t) => t.sourceTreeId === treeId);
+}
+
+function saveTreeTemplate(tree, fromUpDay) {
+  if (isTemplateSaved(tree.treeId)) return;
+  state = saveTemplate(state, templateFromTree(tree, { fromUpDay }));
+  save();
+  renderHistory();
+  renderNp();
+}
+
+function templateButton(tree, fromUpDay) {
+  const saved = isTemplateSaved(tree.treeId);
+  const b = el("button", "btn small-btn" + (saved ? " saved" : ""), saved ? "Saved" : "Save template");
+  b.type = "button";
+  b.disabled = saved;
+  b.addEventListener("click", () => saveTreeTemplate(tree, fromUpDay));
+  return b;
+}
+
+function rollNode(n) {
+  const r = n.roll;
+  const li = el("li", "tree-node " + tone(r.roll) + (isFail(r) ? " failed" : "") + (r.branchType === "sibling" ? " side" : ""));
+  li.style.setProperty("--depth", String(n.depth));
+  li.dataset.rollId = r.id;
+  li.dataset.depth = String(n.depth);
+  li.dataset.branch = r.branchType || "root";
+  const row = el("div", "hist-row");
+  row.appendChild(el("div", "hist-num " + tone(r.roll), String(r.roll)));
+  const body = el("div", "hist-body");
+  const q = el("div", "hist-q");
+  if (r.branchType === "sibling") q.appendChild(el("span", "side-badge", "side"));
+  q.appendChild(document.createTextNode(r.question || "(no question)"));
+  if (isFail(r)) q.appendChild(el("span", "fail-badge", "FAIL"));
+  body.appendChild(q);
+  let meta = r.label + " | " + r.lisbonDate + " " + r.lisbonTime;
+  if (r.mode === "versus") meta = versusWinnerText(r) + " | " + meta;
+  body.appendChild(el("div", "hist-meta", meta));
+  row.appendChild(body);
+  row.appendChild(deleteButton(r));
+  li.appendChild(row);
+  const acts = el("div", "hist-actions");
+  const lower = el("button", "btn small-btn", "+ Lower");
+  lower.type = "button";
+  lower.setAttribute("aria-label", "Lower branch of: " + r.question);
+  lower.addEventListener("click", () => startBranch(r.id, "child"));
+  const side = el("button", "btn small-btn", "+ Side");
+  side.type = "button";
+  side.setAttribute("aria-label", "Side branch of: " + r.question);
+  side.addEventListener("click", () => startBranch(r.id, "sibling"));
+  acts.append(lower, side, failButton(r));
+  li.appendChild(acts);
+  return li;
+}
 
 function renderHistory() {
   const list = $("#history-list");
   list.replaceChildren();
   const rolls = state.rolls;
   $("#history-empty").hidden = rolls.length > 0;
-  $("#roll-count").textContent = rolls.length ? rolls.length + (rolls.length === 1 ? " roll" : " rolls") : "";
-  for (const r of rolls.slice(0, 200)) {
-    const li = el("li", "hist-item " + tone(r.roll));
-    const row = el("div", "hist-row");
-    row.appendChild(el("div", "hist-num " + tone(r.roll), String(r.roll)));
-    const body = el("div", "hist-body");
-    body.appendChild(el("div", "hist-q", r.question || "(no question)"));
-    body.appendChild(el("div", "hist-meta", r.label + " | " + r.lisbonDate + " " + r.lisbonTime));
-    row.appendChild(body);
-    const del = el("button", "del-btn", pendingDelete === r.id ? "Delete?" : "\u00d7");
-    del.type = "button";
-    del.setAttribute("aria-label", pendingDelete === r.id ? "Confirm delete roll" : "Delete roll");
-    if (pendingDelete === r.id) del.classList.add("confirm");
-    del.addEventListener("click", () => {
-      if (pendingDelete === r.id) {
-        state = deleteRoll(state, r.id);
-        if (latestId === r.id) latestId = null;
-        pendingDelete = null;
-        save();
-        if (!latestId) $("#result").hidden = true;
-        renderHistory();
-      } else {
-        pendingDelete = r.id;
-        renderHistory();
-        setTimeout(() => {
-          if (pendingDelete === r.id) {
-            pendingDelete = null;
-            renderHistory();
-          }
-        }, 3000);
-      }
-    });
-    row.appendChild(del);
-    li.appendChild(row);
-    li.appendChild(tagButtons(r, true));
-    const acts = el("div", "hist-actions");
-    const reask = el("button", "btn", "Re-ask");
-    reask.type = "button";
-    reask.setAttribute("aria-label", "Re-ask: " + r.question);
-    reask.addEventListener("click", () => loadQuestion(r.question));
-    acts.appendChild(reask);
-    li.appendChild(acts);
-    list.appendChild(li);
+  const trees = buildChoiceTrees(rolls);
+  $("#roll-count").textContent = rolls.length ? rolls.length + (rolls.length === 1 ? " roll" : " rolls") + ", " + trees.length + (trees.length === 1 ? " tree" : " trees") : "";
+  for (const t of trees.slice(0, 100)) {
+    const card = el("li", "tree-card");
+    card.dataset.treeId = t.treeId;
+    const head = el("div", "tree-head");
+    const first = t.rolls[0];
+    head.appendChild(el("span", "tree-title", t.date + " " + first.lisbonTime.slice(0, 5) + " | " + t.nodes.length + (t.nodes.length === 1 ? " roll" : " rolls")));
+    head.appendChild(templateButton(t, false));
+    card.appendChild(head);
+    const ul = el("ul", "tree-nodes");
+    for (const n of t.nodes) ul.appendChild(rollNode(n));
+    card.appendChild(ul);
+    list.appendChild(card);
   }
+}
+
+
+// ---------- List picks log ----------
+let pendingPickDelete = null;
+
+function sortedPicks() {
+  return [...(state.listPicks || [])].sort((a, b) => String(b.timestampIso).localeCompare(String(a.timestampIso)));
+}
+
+function pickDeleteButton(p) {
+  const armed = pendingPickDelete === p.id;
+  const b = el("button", "del-btn" + (armed ? " confirm" : ""), armed ? "Delete?" : "\u00d7");
+  b.type = "button";
+  b.setAttribute("aria-label", (armed ? "Confirm delete pick " : "Delete pick ") + p.text);
+  b.addEventListener("click", () => {
+    if (armed) {
+      pendingPickDelete = null;
+      state = deleteListPick(state, p.id);
+      save();
+      renderLists();
+    } else {
+      pendingPickDelete = p.id;
+      renderLists();
+      setTimeout(() => {
+        if (pendingPickDelete === p.id) {
+          pendingPickDelete = null;
+          renderLists();
+        }
+      }, 3000);
+    }
+  });
+  return b;
+}
+
+function renderRecentPicks() {
+  const ul = $("#recent-picks");
+  if (!ul) return;
+  ul.replaceChildren();
+  const picks = sortedPicks();
+  $("#recent-picks-empty").hidden = picks.length > 0;
+  $("#pick-count").textContent = picks.length ? picks.length + (picks.length === 1 ? " pick" : " picks") : "";
+  for (const p of picks.slice(0, 30)) {
+    const li = el("li", "pick-log-item");
+    li.dataset.pickId = p.id;
+    const body = el("div", "pick-log-body");
+    body.appendChild(el("div", "pick-log-text", p.text));
+    const meta = el("div", "pick-log-meta");
+    meta.appendChild(el("span", "pill-mini", p.listName || "list"));
+    meta.appendChild(el("span", "pill-mini " + p.source, p.source === "all" ? "all lists" : "single list"));
+    meta.appendChild(el("span", "muted small", p.lisbonDate + " " + p.lisbonTime));
+    body.appendChild(meta);
+    li.appendChild(body);
+    li.appendChild(pickDeleteButton(p));
+    ul.appendChild(li);
+  }
+}
+
+function listRecentStrip(listId) {
+  const picks = sortedPicks().filter((p) => p.listId === listId);
+  const box = el("div", "list-recent");
+  if (!picks.length) return box;
+  const det = el("details");
+  det.appendChild(el("summary", "small muted", "Recent picks for this list (" + picks.length + ")"));
+  const ul = el("ul", "pick-log compact");
+  for (const p of picks.slice(0, 3)) {
+    const li = el("li", "pick-log-item");
+    const body = el("div", "pick-log-body");
+    body.appendChild(el("div", "pick-log-text", p.text));
+    const meta = el("div", "pick-log-meta");
+    meta.appendChild(el("span", "pill-mini " + p.source, p.source === "all" ? "all lists" : "single list"));
+    meta.appendChild(el("span", "muted small", p.lisbonDate + " " + p.lisbonTime));
+    body.appendChild(meta);
+    li.appendChild(body);
+    ul.appendChild(li);
+  }
+  det.appendChild(ul);
+  box.appendChild(det);
+  return box;
 }
 
 // ---------- Edit dialog ----------
@@ -318,6 +573,9 @@ function pickAll() {
   lastAllPick = pick.itemId;
   lastAllPickText = pick.text;
   renderPick(box, $("#pick-all-item"), $("#pick-all-list"), pick);
+  state = addListPick(state, makeListPick(pick, "all"));
+  save();
+  renderLists();
   vibrate(15);
 }
 
@@ -336,6 +594,7 @@ function renderLists() {
   root.replaceChildren();
   $("#lists-empty").hidden = state.lists.length > 0;
 
+  renderRecentPicks();
   for (const list of state.lists) {
     const card = el("section", "card list-card");
     card.dataset.listId = list.id;
@@ -377,7 +636,8 @@ function renderLists() {
     askBtn.type = "button";
     let inlinePickText = null;
     askBtn.addEventListener("click", () => {
-      if (inlinePickText) loadQuestion(askDiceQuestion(inlinePickText));
+      const t = inlinePickText || askBtn.dataset.pickText;
+      if (t) loadQuestion(askDiceQuestion(t));
     });
     inlineActs.appendChild(askBtn);
     inline.appendChild(inlineActs);
@@ -388,6 +648,16 @@ function renderLists() {
       inline.hidden = false;
       inlineItem.textContent = pick.text;
       inlinePickText = pick.text;
+      state = addListPick(state, makeListPick(pick, "single"));
+      save();
+      renderLists();
+      const fresh = document.querySelector('[data-list-id="' + CSS.escape(list.id) + '"]');
+      if (fresh) {
+        const again = fresh.querySelector(".pick-inline");
+        again.hidden = false;
+        again.querySelector(".pick-item").textContent = pick.text;
+        fresh.querySelector(".pick-inline .btn").dataset.pickText = pick.text;
+      }
       vibrate(15);
     });
     actions.appendChild(pickBtn);
@@ -440,6 +710,7 @@ function renderLists() {
     });
     add.append(ta, addBtn);
     card.appendChild(add);
+    card.appendChild(listRecentStrip(list.id));
     root.appendChild(card);
   }
 }
@@ -777,59 +1048,147 @@ function renderUpDays(entries) {
   }
 }
 
-function renderChains() {
-  const box = $("#np-chains");
+let pendingSavedDelete = null;
+
+function renderFailSummary() {
+  const box = $("#fail-summary");
   box.replaceChildren();
-  const chains = inferQuestionChains(state.rolls, 15).reverse();
-  if (!chains.length) {
-    box.appendChild(el("p", "empty", "No rolls yet. Once you roll on the Roll tab, chains of related questions will appear here."));
+  const f = failSummary(state.rolls || []);
+  if (!f.total) {
+    box.appendChild(el("p", "empty", "No rolls yet."));
     return;
   }
-  for (const c of chains.slice(0, 30)) {
-    const div = el("div", "chain");
-    const time = c.startLisbonTime === c.endLisbonTime ? c.startLisbonTime : c.startLisbonTime + " to " + c.endLisbonTime;
-    div.appendChild(el("div", "small muted", c.lisbonDate + " " + time + " | " + c.rollCount + (c.rollCount === 1 ? " roll" : " rolls")));
-    const ol = el("ol");
-    for (const r of c.rolls) {
-      const li = el("li");
-      li.appendChild(el("span", "roll-tag " + tone(r.roll), r.roll + " "));
-      li.appendChild(document.createTextNode(r.question + " (" + r.label + ")" + (r.outcome ? ", " + r.outcome : "")));
-      ol.appendChild(li);
-    }
-    div.appendChild(ol);
-    box.appendChild(div);
-  }
-}
-
-function pct(x) {
-  return x == null ? "n/a" : Math.round(x * 100) + "%";
-}
-
-function renderPatterns(entries) {
-  const box = $("#np-patterns");
-  box.replaceChildren();
-  const a = analyzeUpDayPatterns(state.rolls, entries, 15);
-  if (!a.hasData) {
-    box.appendChild(el("p", "", "Not enough data yet."));
-    box.appendChild(el("p", "muted small", "When rolls from the Roll tab fall on days you close as UP, this card will show which questions tended to start those days, which two-step question orders repeated, and how often you marked rolls as followed. It reflects your own logged choices, as a prompt for reflection."));
-    if (a.totalRolls) box.appendChild(el("p", "muted small", a.totalRolls + " roll(s) logged so far, none yet on a day closed as UP."));
-    return;
-  }
-  box.appendChild(el("p", "small muted", a.upDayRolls + " roll(s) in " + a.upDayChains + " chain(s) on UP days."));
   const ul = el("ul", "kv");
-  const add = (k, v) => { const li = el("li"); li.appendChild(el("span", "k", k)); li.appendChild(el("span", "v", v)); ul.appendChild(li); };
-  add("Followed on UP days", pct(a.upDayFollow.followedOfTagged) + " of tagged (" + a.upDayFollow.followed + "/" + a.upDayFollow.tagged + ")");
-  add("Followed overall", pct(a.overallFollow.followedOfTagged) + " of tagged (" + a.overallFollow.followed + "/" + a.overallFollow.tagged + ")");
+  const row = (k, v) => { const li = el("li"); li.appendChild(el("span", "k", k)); li.appendChild(el("span", "v", v)); ul.appendChild(li); };
+  row("Rolls followed", f.followed + " of " + f.total);
+  row("FAIL", String(f.fails));
   box.appendChild(ul);
-  const list = (title, items) => {
-    box.appendChild(el("h3", "small", title));
-    if (!items.length) { box.appendChild(el("p", "muted small", "None yet.")); return; }
-    const ol = el("ol");
-    for (const it of items) ol.appendChild(el("li", "", it.text + " (" + it.count + ")"));
-    box.appendChild(ol);
-  };
-  list("Common first questions in UP-day chains", a.starters);
-  list("Common two-step question orders on UP days", a.sequences);
+  if (f.fails) {
+    const det = el("details", "fail-list");
+    det.appendChild(el("summary", "small", "Show FAIL rolls"));
+    const list = el("ul", "pick-log");
+    for (const r of f.failRolls) {
+      const li = el("li", "pick-log-item");
+      const body = el("div", "pick-log-body");
+      const q = el("div", "pick-log-text");
+      q.appendChild(document.createTextNode(r.question || "(no question)"));
+      q.appendChild(el("span", "fail-badge", "FAIL"));
+      body.appendChild(q);
+      body.appendChild(el("div", "muted small", r.roll + " (" + r.label + ") | " + r.lisbonDate + " " + r.lisbonTime));
+      li.appendChild(body);
+      list.appendChild(li);
+    }
+    det.appendChild(list);
+    box.appendChild(det);
+  }
+}
+
+function treeSequence(tree) {
+  const ol = el("ol", "tree-seq");
+  for (const n of tree.nodes) {
+    const li = el("li", n.roll.branchType === "sibling" ? "side" : "");
+    li.style.setProperty("--depth", String(n.depth));
+    if (n.roll.branchType === "sibling") li.appendChild(el("span", "side-badge", "side"));
+    li.appendChild(document.createTextNode(n.roll.question));
+    if (n.roll.mode === "versus") li.appendChild(el("span", "muted small", " (versus)"));
+    if (isFail(n.roll)) li.appendChild(el("span", "fail-badge", "FAIL"));
+    ol.appendChild(li);
+  }
+  return ol;
+}
+
+function renderUpTrees(entries) {
+  const box = $("#up-trees");
+  box.replaceChildren();
+  const trees = upDayTrees(state.rolls || [], entries);
+  if (!trees.length) {
+    box.appendChild(el("p", "empty", "No choice trees on UP days yet. Trees with rolls on a day you close as UP will appear here."));
+    return;
+  }
+  for (const t of trees.slice(0, 30)) {
+    const card = el("div", "saved-tree");
+    const head = el("div", "tree-head");
+    head.appendChild(el("span", "tree-title", t.date + " | " + t.nodes.length + (t.nodes.length === 1 ? " roll" : " rolls")));
+    head.appendChild(templateButton(t, true));
+    card.appendChild(head);
+    card.appendChild(treeSequence(t));
+    box.appendChild(card);
+  }
+}
+
+function loadTemplateStep(q) {
+  if (q.mode === "versus") {
+    setRollMode("versus");
+    showTab("roll");
+    $("#option-a").value = q.optionA || "";
+    $("#option-b").value = q.optionB || "";
+    window.scrollTo(0, 0);
+    $("#option-a").focus();
+    return;
+  }
+  setRollMode("question");
+  loadQuestion(q.text);
+}
+
+function renderSavedTrees() {
+  const box = $("#saved-trees");
+  box.replaceChildren();
+  const saved = [...(state.savedTrees || [])].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+  if (!saved.length) {
+    box.appendChild(el("p", "empty", "No saved choice trees yet. Tap Save template on a tree in the Roll log."));
+    return;
+  }
+  for (const t of saved) {
+    const card = el("div", "saved-tree");
+    card.dataset.savedId = t.id;
+    const head = el("div", "tree-head");
+    const title = el("span", "tree-title", t.name);
+    if (t.fromUpDay) title.appendChild(el("span", "pill-mini up", "UP day"));
+    head.appendChild(title);
+    const armed = pendingSavedDelete === t.id;
+    const del = el("button", "btn small-btn danger", armed ? "Tap again to delete" : "Delete");
+    del.type = "button";
+    del.addEventListener("click", () => {
+      if (armed) {
+        pendingSavedDelete = null;
+        state = deleteSavedTree(state, t.id);
+        save();
+        renderHistory();
+        renderNp();
+      } else {
+        pendingSavedDelete = t.id;
+        renderSavedTrees();
+        setTimeout(() => {
+          if (pendingSavedDelete === t.id) {
+            pendingSavedDelete = null;
+            renderSavedTrees();
+          }
+        }, 3000);
+      }
+    });
+    head.appendChild(del);
+    card.appendChild(head);
+    if (t.sourceDate) card.appendChild(el("div", "muted small", "From " + t.sourceDate));
+    const ol = el("ol", "tree-seq");
+    t.questions.forEach((q, i) => {
+      const li = el("li", q.branchType === "sibling" ? "side" : "");
+      li.style.setProperty("--depth", String(q.depth));
+      const btn = el("button", "step-btn", "");
+      btn.type = "button";
+      if (q.branchType === "sibling") btn.appendChild(el("span", "side-badge", "side"));
+      btn.appendChild(document.createTextNode(q.text));
+      btn.setAttribute("aria-label", "Load step " + (i + 1) + ": " + q.text);
+      btn.addEventListener("click", () => loadTemplateStep(q));
+      li.appendChild(btn);
+      ol.appendChild(li);
+    });
+    card.appendChild(ol);
+    const load = el("button", "btn small-btn primary", "Load Q1");
+    load.type = "button";
+    load.addEventListener("click", () => { if (t.questions[0]) loadTemplateStep(t.questions[0]); });
+    card.appendChild(load);
+    box.appendChild(card);
+  }
 }
 
 function renderNpHistory(entries) {
@@ -965,8 +1324,9 @@ function renderNp() {
   renderNpChart(entries);
   renderStretches(stats);
   renderUpDays(entries);
-  renderChains();
-  renderPatterns(entries);
+  renderFailSummary();
+  renderUpTrees(entries);
+  renderSavedTrees();
   renderNpHistory(entries);
 }
 

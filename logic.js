@@ -79,9 +79,58 @@ export function makeRoll(question, roll, now = new Date(), id = newId()) {
     timestampIso: now.toISOString(),
     lisbonTime,
     lisbonDate,
-    outcome: null,
+    outcome: "followed",
     updatedAt: now.toISOString(),
+    treeId: id,
+    parentId: null,
+    branchType: "root",
+    mode: "question",
   };
+}
+
+// Versus roll: Option A wins on 4-6, Option B wins on 1-3. Same 1-6 scale.
+export function makeVersusRoll(optionA, optionB, roll, now = new Date(), id = newId()) {
+  const a = String(optionA ?? "").trim();
+  const b = String(optionB ?? "").trim();
+  const base = makeRoll(a + " vs " + b, roll, now, id);
+  return { ...base, mode: "versus", optionA: a, optionB: b };
+}
+
+export function versusWinner(roll) {
+  return roll >= 4 ? "A" : "B";
+}
+
+export function versusWinnerText(entry) {
+  const side = versusWinner(entry.roll);
+  const name = side === "A" ? entry.optionA : entry.optionB;
+  return "Option " + side + " wins: " + name;
+}
+
+// Place a new roll in a choice tree.
+// branch: "root" | "child" (lower branch of target) | "sibling" (side branch of target).
+export function placeInTree(entry, branch, target) {
+  if (!target || branch === "root" || (branch !== "child" && branch !== "sibling")) {
+    return { ...entry, treeId: entry.id, parentId: null, branchType: "root" };
+  }
+  const treeId = target.treeId || target.id;
+  if (branch === "child") return { ...entry, treeId, parentId: target.id, branchType: "child" };
+  return { ...entry, treeId, parentId: target.parentId || null, branchType: "sibling" };
+}
+
+// FAIL toggle: switches between "followed" and "fail".
+export function toggleFail(entry, now = new Date()) {
+  return { ...entry, outcome: entry.outcome === "fail" ? "followed" : "fail", updatedAt: now.toISOString() };
+}
+
+export function isFail(entry) {
+  return !!entry && entry.outcome === "fail";
+}
+
+// Missing, null or legacy outcomes all count as followed. Only "fail" is a FAIL.
+export function failSummary(rolls) {
+  const list = rolls || [];
+  const fails = list.filter(isFail).sort((a, b) => String(b.timestampIso).localeCompare(String(a.timestampIso)));
+  return { total: list.length, fails: fails.length, followed: list.length - fails.length, failRolls: fails };
 }
 
 // Toggle an outcome tag. Tapping the active tag clears it. Unknown tags are rejected.
@@ -104,6 +153,10 @@ export function emptyState() {
     deletedRollIds: [],
     deletedListIds: [],
     deletedNpLogDates: [],
+    listPicks: [],
+    deletedListPickIds: [],
+    savedTrees: [],
+    deletedSavedTreeIds: [],
   };
 }
 
@@ -227,8 +280,13 @@ export function normalizeState(raw) {
           timestampIso: r.timestampIso ?? null,
           lisbonDate: parts.lisbonDate,
           lisbonTime: parts.lisbonTime,
-          outcome: OUTCOMES.includes(r.outcome) ? r.outcome : null,
+          outcome: typeof r.outcome === "string" && r.outcome ? r.outcome : "followed",
           updatedAt: validIso(r.updatedAt) || r.timestampIso || null,
+          treeId: typeof r.treeId === "string" && r.treeId ? r.treeId : String(r.id ?? ""),
+          parentId: typeof r.parentId === "string" && r.parentId ? r.parentId : null,
+          branchType: ["root", "child", "sibling"].includes(r.branchType) ? r.branchType : (typeof r.parentId === "string" && r.parentId ? "child" : "root"),
+          mode: r.mode === "versus" ? "versus" : "question",
+          ...(r.mode === "versus" ? { optionA: String(r.optionA ?? ""), optionB: String(r.optionB ?? "") } : {}),
         };
       });
   }
@@ -249,6 +307,11 @@ export function normalizeState(raw) {
       }));
   }
   s.npCloses = normalizeNpCloses(raw.npCloses ?? raw.npLogs);
+  for (const r of s.rolls) if (!r.treeId) r.treeId = r.id;
+  s.listPicks = normalizeListPicks(raw.listPicks);
+  s.deletedListPickIds = normalizeTombstones(raw.deletedListPickIds);
+  s.savedTrees = normalizeSavedTrees(raw.savedTrees);
+  s.deletedSavedTreeIds = normalizeTombstones(raw.deletedSavedTreeIds);
   s.deletedRollIds = normalizeTombstones(raw.deletedRollIds);
   s.deletedListIds = normalizeTombstones(raw.deletedListIds);
   s.deletedNpLogDates = normalizeTombstones(raw.deletedNpLogDates, true);
@@ -512,29 +575,35 @@ function cleanMd(text) {
     .trim();
 }
 
-// Full Markdown export: dice rolls grouped by inferred chains, topic lists, phone-logged NP closes.
+// Full Markdown export: dice rolls grouped by choice trees, topic lists, list picks, saved trees, phone-logged NP closes.
 export function exportMarkdown(state, maxGapMinutes = 15) {
   const lines = ["# Productivity Dice export", ""];
 
-  lines.push("## Dice rolls", "");
-  const chains = inferQuestionChains(state.rolls || [], maxGapMinutes);
-  if (!chains.length) lines.push("No rolls logged yet.", "");
+  lines.push("## Dice rolls (choice trees)", "");
+  const trees = buildChoiceTrees(state.rolls || []);
+  if (!trees.length) lines.push("No rolls logged yet.", "");
   const byDate = new Map();
-  for (const c of chains) {
-    if (!byDate.has(c.lisbonDate)) byDate.set(c.lisbonDate, []);
-    byDate.get(c.lisbonDate).push(c);
+  for (const t of trees) {
+    if (!byDate.has(t.date)) byDate.set(t.date, []);
+    byDate.get(t.date).push(t);
   }
-  for (const [date, dayChains] of byDate) {
+  for (const date of [...byDate.keys()].sort()) {
     lines.push("### " + date, "");
-    dayChains.forEach((c, i) => {
-      const time = c.startLisbonTime === c.endLisbonTime ? c.startLisbonTime : c.startLisbonTime + " to " + c.endLisbonTime;
-      lines.push("Chain " + (i + 1) + " (" + time + " Lisbon, " + c.rollCount + (c.rollCount === 1 ? " roll" : " rolls") + ")", "");
-      for (const r of c.rolls) {
-        lines.push("- " + r.lisbonTime + " | " + r.roll + " (" + r.label + ") | " + cleanMd(r.question) + (r.outcome ? " | " + r.outcome : ""));
+    byDate.get(date).forEach((t, i) => {
+      lines.push("Tree " + (i + 1) + " (" + t.nodes.length + (t.nodes.length === 1 ? " roll" : " rolls") + ")", "");
+      for (const n of t.nodes) {
+        const r = n.roll;
+        const indent = "  ".repeat(n.depth);
+        const branch = r.branchType === "sibling" ? "[side branch] " : "";
+        let text = cleanMd(r.question);
+        if (r.mode === "versus") text += " [versus: " + versusWinnerText(r) + "]";
+        lines.push(indent + "- " + r.lisbonTime + " | " + r.roll + " (" + r.label + ") | " + branch + text + (isFail(r) ? " | FAIL" : ""));
       }
       lines.push("");
     });
   }
+  const fs = failSummary(state.rolls || []);
+  if (fs.total) lines.push("Rolls followed: " + fs.followed + " of " + fs.total + ". FAIL: " + fs.fails + ".", "");
 
   lines.push("## Topic lists", "");
   const lists = state.lists || [];
@@ -543,6 +612,23 @@ export function exportMarkdown(state, maxGapMinutes = 15) {
     lines.push("### " + cleanMd(l.name), "");
     if (!l.items.length) lines.push("- (no items)");
     for (const it of l.items) lines.push("- " + cleanMd(it.text));
+    lines.push("");
+  }
+
+  lines.push("## List picks", "");
+  const picks = [...(state.listPicks || [])].sort((a, b) => String(b.timestampIso).localeCompare(String(a.timestampIso)));
+  if (!picks.length) lines.push("No list picks logged yet.", "");
+  for (const p of picks) {
+    lines.push("- " + p.lisbonDate + " " + p.lisbonTime + " | " + cleanMd(p.text) + " | " + cleanMd(p.listName) + " | " + p.source);
+  }
+  if (picks.length) lines.push("");
+
+  lines.push("## Reusable choice trees", "");
+  const saved = state.savedTrees || [];
+  if (!saved.length) lines.push("No saved choice trees yet.", "");
+  for (const t of saved) {
+    lines.push("### " + cleanMd(t.name) + (t.fromUpDay ? " (from an UP day)" : ""), "");
+    for (const q of t.questions) lines.push("  ".repeat(q.depth) + "- " + (q.branchType === "sibling" ? "[side branch] " : "") + cleanMd(q.text));
     lines.push("");
   }
 
@@ -716,6 +802,10 @@ export function exportJsonPayload(state, now = new Date()) {
     deletedRollIds: state.deletedRollIds || [],
     deletedListIds: state.deletedListIds || [],
     deletedNpLogDates: state.deletedNpLogDates || [],
+    listPicks: state.listPicks || [],
+    deletedListPickIds: state.deletedListPickIds || [],
+    savedTrees: state.savedTrees || [],
+    deletedSavedTreeIds: state.deletedSavedTreeIds || [],
   };
 }
 
@@ -868,11 +958,15 @@ export function toSyncDoc(state, now = new Date()) {
     deletedListIds: s.deletedListIds,
     npLogs: s.npCloses,
     deletedNpLogDates: s.deletedNpLogDates,
+    listPicks: s.listPicks,
+    deletedListPickIds: s.deletedListPickIds,
+    savedTrees: s.savedTrees,
+    deletedSavedTreeIds: s.deletedSavedTreeIds,
   };
 }
 
 export function emptySyncDoc() {
-  return { version: 1, updatedAt: null, rolls: [], deletedRollIds: [], lists: [], deletedListIds: [], npLogs: [], deletedNpLogDates: [] };
+  return { version: 1, updatedAt: null, rolls: [], deletedRollIds: [], lists: [], deletedListIds: [], npLogs: [], deletedNpLogDates: [], listPicks: [], deletedListPickIds: [], savedTrees: [], deletedSavedTreeIds: [] };
 }
 
 // Merge local app state with a remote sync document. Returns a new app state.
@@ -883,6 +977,8 @@ export function mergeSyncState(localState, remoteState) {
   const deletedRollIds = unionTombstones(local.deletedRollIds, remote.deletedRollIds);
   const deletedListIds = unionTombstones(local.deletedListIds, remote.deletedListIds);
   const deletedNpLogDates = unionTombstones(local.deletedNpLogDates, remote.deletedNpLogDates, true);
+  const deletedListPickIds = unionTombstones(local.deletedListPickIds, remote.deletedListPickIds);
+  const deletedSavedTreeIds = unionTombstones(local.deletedSavedTreeIds, remote.deletedSavedTreeIds);
   return {
     ...local,
     rolls: mergeRolls(local.rolls, remote.rolls, tombMap(deletedRollIds)),
@@ -891,6 +987,10 @@ export function mergeSyncState(localState, remoteState) {
     deletedRollIds,
     deletedListIds,
     deletedNpLogDates,
+    listPicks: mergeById(local.listPicks, remote.listPicks, tombMap(deletedListPickIds), (p) => p.timestampIso),
+    deletedListPickIds,
+    savedTrees: mergeById(local.savedTrees, remote.savedTrees, tombMap(deletedSavedTreeIds)),
+    deletedSavedTreeIds,
     importedNp: local.importedNp,
   };
 }
@@ -907,6 +1007,10 @@ export function syncContentEquals(a, b) {
       deletedRollIds: strip(d.deletedRollIds).sort((p, q) => p.id.localeCompare(q.id)),
       deletedListIds: strip(d.deletedListIds).sort((p, q) => p.id.localeCompare(q.id)),
       deletedNpLogDates: strip(d.deletedNpLogDates).sort((p, q) => p.date.localeCompare(q.date)),
+      listPicks: [...(d.listPicks || [])].sort((p, q) => p.id.localeCompare(q.id)),
+      deletedListPickIds: strip(d.deletedListPickIds || []).sort((p, q) => p.id.localeCompare(q.id)),
+      savedTrees: [...(d.savedTrees || [])].sort((p, q) => p.id.localeCompare(q.id)),
+      deletedSavedTreeIds: strip(d.deletedSavedTreeIds || []).sort((p, q) => p.id.localeCompare(q.id)),
     });
   };
   return pick(a) === pick(b);
@@ -947,4 +1051,217 @@ export function parseImportJson(text) {
     return { ok: check.ok, kind, parsed, error: check.error };
   }
   return { ok: false, kind, parsed, error: "This is not a Productivity Dice backup or NP history. Nothing was changed." };
+}
+
+// ---- V2: list picks, saved choice trees, tree building ----
+
+export function normalizeListPicks(arr) {
+  if (!Array.isArray(arr)) return [];
+  return arr
+    .filter((p) => p && typeof p === "object" && String(p.text ?? "").trim())
+    .map((p) => {
+      const d = p.timestampIso ? new Date(p.timestampIso) : null;
+      const parts = d && !isNaN(d) ? lisbonParts(d) : { lisbonDate: p.lisbonDate || "", lisbonTime: p.lisbonTime || "" };
+      return {
+        id: String(p.id ?? newId()),
+        listId: String(p.listId ?? ""),
+        listName: String(p.listName ?? ""),
+        itemId: String(p.itemId ?? ""),
+        text: String(p.text).trim(),
+        timestampIso: p.timestampIso ?? null,
+        lisbonDate: p.lisbonDate || parts.lisbonDate,
+        lisbonTime: p.lisbonTime || parts.lisbonTime,
+        source: p.source === "all" ? "all" : "single",
+        updatedAt: validIso(p.updatedAt) || p.timestampIso || null,
+      };
+    });
+}
+
+export function makeListPick(pick, source, now = new Date(), id = newId()) {
+  const { lisbonDate, lisbonTime } = lisbonParts(now);
+  return {
+    id,
+    listId: pick.listId,
+    listName: pick.listName,
+    itemId: pick.itemId,
+    text: pick.text,
+    timestampIso: now.toISOString(),
+    lisbonDate,
+    lisbonTime: lisbonTime.slice(0, 5),
+    source: source === "all" ? "all" : "single",
+    updatedAt: now.toISOString(),
+  };
+}
+
+export function addListPick(state, pick) {
+  return { ...state, listPicks: [pick, ...(state.listPicks || [])] };
+}
+
+export function deleteListPick(state, id) {
+  const existed = (state.listPicks || []).some((p) => p.id === id);
+  return {
+    ...state,
+    listPicks: (state.listPicks || []).filter((p) => p.id !== id),
+    deletedListPickIds: existed ? addTombstone(state.deletedListPickIds, id) : (state.deletedListPickIds || []),
+  };
+}
+
+export function normalizeSavedTrees(arr) {
+  if (!Array.isArray(arr)) return [];
+  return arr
+    .filter((t) => t && typeof t === "object" && Array.isArray(t.questions))
+    .map((t) => ({
+      id: String(t.id ?? newId()),
+      name: String(t.name ?? "Choice tree").trim() || "Choice tree",
+      sourceTreeId: t.sourceTreeId != null ? String(t.sourceTreeId) : null,
+      sourceDate: typeof t.sourceDate === "string" ? t.sourceDate : null,
+      fromUpDay: !!t.fromUpDay,
+      questions: t.questions
+        .filter((q) => q && String(q.text ?? "").trim())
+        .map((q) => ({
+          text: String(q.text).trim(),
+          mode: q.mode === "versus" ? "versus" : "question",
+          optionA: q.mode === "versus" ? String(q.optionA ?? "") : null,
+          optionB: q.mode === "versus" ? String(q.optionB ?? "") : null,
+          depth: Number.isInteger(q.depth) && q.depth >= 0 ? q.depth : 0,
+          branchType: ["root", "child", "sibling"].includes(q.branchType) ? q.branchType : "root",
+        })),
+      createdAt: validIso(t.createdAt),
+      updatedAt: validIso(t.updatedAt) || validIso(t.createdAt),
+    }));
+}
+
+// Merge two arrays of records by id. Newer updatedAt wins. Tombstoned ids are dropped
+// unless the record was changed after the deletion.
+function mergeById(local, remote, tombs, tieTime) {
+  const byId = new Map();
+  for (const x of remote || []) byId.set(x.id, x);
+  for (const x of local || []) {
+    const other = byId.get(x.id);
+    if (!other || timeOf(x.updatedAt) >= timeOf(other.updatedAt)) byId.set(x.id, x);
+  }
+  return [...byId.values()]
+    .filter((x) => !isTombstoned(tombs.get(x.id), x.updatedAt || (tieTime ? tieTime(x) : null)))
+    .sort((a, b) => timeOf(b.updatedAt || b.createdAt) - timeOf(a.updatedAt || a.createdAt));
+}
+
+export function deleteSavedTree(state, id) {
+  const existed = (state.savedTrees || []).some((t) => t.id === id);
+  return {
+    ...state,
+    savedTrees: (state.savedTrees || []).filter((t) => t.id !== id),
+    deletedSavedTreeIds: existed ? addTombstone(state.deletedSavedTreeIds, id) : (state.deletedSavedTreeIds || []),
+  };
+}
+
+function rollOrder(a, b) {
+  return String(a.timestampIso || "").localeCompare(String(b.timestampIso || ""));
+}
+
+// Build choice trees from rolls. Returns newest trees first.
+// Each tree: { treeId, date, rolls: [roll...], nodes: [{ roll, depth, children: [] }] in display order }
+export function buildChoiceTrees(rolls) {
+  const norm = (rolls || []).map((r) => ({
+    ...r,
+    treeId: r.treeId || r.id,
+    parentId: r.parentId || null,
+    branchType: r.branchType || (r.parentId ? "child" : "root"),
+  }));
+  const groups = new Map();
+  for (const r of norm) {
+    if (!groups.has(r.treeId)) groups.set(r.treeId, []);
+    groups.get(r.treeId).push(r);
+  }
+  const trees = [];
+  for (const [treeId, members] of groups) {
+    const sorted = [...members].sort(rollOrder);
+    const byId = new Map(sorted.map((r) => [r.id, r]));
+    const depthOf = new Map();
+    const depth = (r, seen = new Set()) => {
+      if (depthOf.has(r.id)) return depthOf.get(r.id);
+      let d = 0;
+      if (r.branchType !== "root" && !seen.has(r.id)) {
+        seen.add(r.id);
+        if (r.branchType === "child" && r.parentId && byId.has(r.parentId)) d = depth(byId.get(r.parentId), seen) + 1;
+        else if (r.branchType === "sibling") {
+          if (r.parentId && byId.has(r.parentId)) d = depth(byId.get(r.parentId), seen) + 1;
+          else d = 0;
+        }
+      }
+      depthOf.set(r.id, d);
+      return d;
+    };
+    // Display order: roots in time order; children right after their parent (and the parent's earlier children);
+    // siblings right after the roll they branch from.
+    const childrenOf = new Map();
+    const siblingsOf = new Map();
+    const tops = [];
+    const anchorForSibling = (r) => {
+      // The sibling shares parentId with its target; anchor it after the earliest roll with that parent in the tree.
+      const candidates = sorted.filter((o) => o.id !== r.id && (o.parentId || null) === (r.parentId || null) && o.branchType !== "sibling" && rollOrder(o, r) <= 0);
+      return candidates.length ? candidates[candidates.length - 1] : null;
+    };
+    for (const r of sorted) {
+      if (r.branchType === "child" && r.parentId && byId.has(r.parentId)) {
+        if (!childrenOf.has(r.parentId)) childrenOf.set(r.parentId, []);
+        childrenOf.get(r.parentId).push(r);
+      } else if (r.branchType === "sibling") {
+        const anchor = anchorForSibling(r);
+        if (anchor) {
+          if (!siblingsOf.has(anchor.id)) siblingsOf.set(anchor.id, []);
+          siblingsOf.get(anchor.id).push(r);
+        } else tops.push(r);
+      } else tops.push(r);
+    }
+    const nodes = [];
+    const visit = (r) => {
+      nodes.push({ roll: r, depth: Math.min(depth(r), 6) });
+      for (const c of childrenOf.get(r.id) || []) visit(c);
+      for (const sb of siblingsOf.get(r.id) || []) visit(sb);
+    };
+    for (const t of tops) visit(t);
+    const first = sorted[0];
+    const last = sorted[sorted.length - 1];
+    trees.push({ treeId, date: first.lisbonDate, startIso: first.timestampIso, lastIso: last.timestampIso, rolls: sorted, nodes });
+  }
+  return trees.sort((a, b) => String(b.lastIso || "").localeCompare(String(a.lastIso || "")));
+}
+
+// Save a tree's question sequence as a reusable template.
+export function templateFromTree(tree, opts = {}, now = new Date(), id = newId()) {
+  const questions = tree.nodes.map((n) => ({
+    text: n.roll.question,
+    mode: n.roll.mode === "versus" ? "versus" : "question",
+    optionA: n.roll.mode === "versus" ? n.roll.optionA || "" : null,
+    optionB: n.roll.mode === "versus" ? n.roll.optionB || "" : null,
+    depth: n.depth,
+    branchType: n.roll.branchType || "root",
+  }));
+  const first = questions[0] ? questions[0].text : "Choice tree";
+  return {
+    id,
+    name: String(opts.name || first).slice(0, 80),
+    sourceTreeId: tree.treeId,
+    sourceDate: tree.date,
+    fromUpDay: !!opts.fromUpDay,
+    questions,
+    createdAt: now.toISOString(),
+    updatedAt: now.toISOString(),
+  };
+}
+
+export function saveTemplate(state, template) {
+  const existing = (state.savedTrees || []).find((t) => t.sourceTreeId && t.sourceTreeId === template.sourceTreeId);
+  if (existing) return state;
+  return {
+    ...state,
+    savedTrees: [template, ...(state.savedTrees || [])],
+    deletedSavedTreeIds: (state.deletedSavedTreeIds || []).filter((t) => t.id !== template.id),
+  };
+}
+
+// Trees that have at least one roll on an UP day. A tree is dated by its first roll.
+export function upDayTrees(rolls, npEntries) {
+  const upDates = new Set((npEntries || []).filter((e) => e.verdict === "UP").map((e) => e.date));
+  return buildChoiceTrees(rolls).filter((t) => t.rolls.some((r) => upDates.has(r.lisbonDate)));
 }
