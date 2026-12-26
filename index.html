@@ -16,6 +16,7 @@
   <header class="topbar">
     <h1 id="screen-title">Roll</h1>
     <span class="topbar-note">Decision tiebreaker</span>
+    <span id="sync-indicator" class="sync-indicator" role="status" hidden></span>
   </header>
 
   <main id="main">
@@ -184,8 +185,32 @@
           <label class="btn file-btn" for="import-file">Import NP JSON</label>
           <input type="file" id="import-file" accept="application/json,.json" hidden>
         </div>
+        <details class="paste-json" id="paste-json">
+          <summary>Paste JSON</summary>
+          <label class="sr-only" for="paste-json-text">JSON text</label>
+          <textarea id="paste-json-text" rows="5" spellcheck="false" placeholder="Paste a backup or NP history JSON here"></textarea>
+          <button type="button" id="paste-json-import" class="btn full">Import Pasted JSON</button>
+          <p id="paste-status" class="hint" role="status"></p>
+        </details>
         <p id="data-status" class="hint" role="status"></p>
         <p class="muted small" id="data-summary"></p>
+      </div>
+
+      <div class="card" id="sync-card">
+        <h2>Private GitHub Sync</h2>
+        <p class="muted small">Optional. Syncs rolls, lists and NP closes both ways with a private GitHub repo you choose, and pulls your NP history from <code>sync/np.json</code> in that repo. Without it the app works locally and offline as usual.</p>
+        <form id="sync-form" autocomplete="off">
+          <label class="small muted" for="sync-repo">Private repo</label>
+          <input type="text" id="sync-repo" placeholder="owner/repo" autocomplete="off" autocapitalize="off" spellcheck="false" inputmode="text">
+          <label class="small muted" for="sync-token">Fine-grained token (Contents: read and write)</label>
+          <input type="password" id="sync-token" placeholder="github_pat_..." autocomplete="off" spellcheck="false">
+          <div class="stack">
+            <button type="submit" id="sync-connect" class="btn primary">Connect &amp; Sync</button>
+            <button type="button" id="sync-disconnect" class="btn danger" hidden>Disconnect &amp; Clear Token</button>
+          </div>
+        </form>
+        <p id="sync-status" class="hint" role="status">Not connected (local only)</p>
+        <p class="muted small">The repo name and token are stored only in this device's localStorage, separate from your app data. They are never included in backups or exports. Use a fine-grained token limited to that one private repo.</p>
       </div>
     </section>
   </main>

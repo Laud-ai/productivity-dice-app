@@ -80,13 +80,14 @@ export function makeRoll(question, roll, now = new Date(), id = newId()) {
     lisbonTime,
     lisbonDate,
     outcome: null,
+    updatedAt: now.toISOString(),
   };
 }
 
 // Toggle an outcome tag. Tapping the active tag clears it. Unknown tags are rejected.
 export function toggleOutcome(entry, outcome) {
   if (!OUTCOMES.includes(outcome)) throw new Error("Unknown outcome: " + outcome);
-  return { ...entry, outcome: entry.outcome === outcome ? null : outcome };
+  return { ...entry, outcome: entry.outcome === outcome ? null : outcome, updatedAt: new Date().toISOString() };
 }
 
 export function emptyImportedNp() {
@@ -94,25 +95,43 @@ export function emptyImportedNp() {
 }
 
 export function emptyState() {
-  return { schemaVersion: SCHEMA_VERSION, rolls: [], lists: [], npCloses: [], importedNp: emptyImportedNp() };
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    rolls: [],
+    lists: [],
+    npCloses: [],
+    importedNp: emptyImportedNp(),
+    deletedRollIds: [],
+    deletedListIds: [],
+    deletedNpLogDates: [],
+  };
 }
 
 // ---- Lists ----
 
+function nowIso() {
+  return new Date().toISOString();
+}
+
 export function addList(state, name, id = newId()) {
   const n = String(name ?? "").trim();
   if (!n) return state;
-  return { ...state, lists: [...state.lists, { id, name: n, items: [] }] };
+  return { ...state, lists: [...state.lists, { id, name: n, items: [], updatedAt: nowIso(), deletedItemIds: [] }] };
 }
 
 export function renameList(state, listId, name) {
   const n = String(name ?? "").trim();
   if (!n) return state;
-  return { ...state, lists: state.lists.map((l) => (l.id === listId ? { ...l, name: n } : l)) };
+  return { ...state, lists: state.lists.map((l) => (l.id === listId ? { ...l, name: n, updatedAt: nowIso() } : l)) };
 }
 
 export function deleteList(state, listId) {
-  return { ...state, lists: state.lists.filter((l) => l.id !== listId) };
+  const existed = state.lists.some((l) => l.id === listId);
+  return {
+    ...state,
+    lists: state.lists.filter((l) => l.id !== listId),
+    deletedListIds: existed ? addTombstone(state.deletedListIds, listId) : (state.deletedListIds || []),
+  };
 }
 
 // Split bulk text into items, one per line, trimmed, dropping blanks.
@@ -129,7 +148,7 @@ export function addItems(state, listId, texts, idFn = newId) {
   return {
     ...state,
     lists: state.lists.map((l) =>
-      l.id === listId ? { ...l, items: [...l.items, ...clean.map((text) => ({ id: idFn(), text }))] } : l
+      l.id === listId ? { ...l, items: [...l.items, ...clean.map((text) => ({ id: idFn(), text, updatedAt: nowIso() }))], updatedAt: nowIso() } : l
     ),
   };
 }
@@ -140,7 +159,7 @@ export function editItem(state, listId, itemId, text) {
   return {
     ...state,
     lists: state.lists.map((l) =>
-      l.id === listId ? { ...l, items: l.items.map((it) => (it.id === itemId ? { ...it, text: t } : it)) } : l
+      l.id === listId ? { ...l, items: l.items.map((it) => (it.id === itemId ? { ...it, text: t, updatedAt: nowIso() } : it)), updatedAt: nowIso() } : l
     ),
   };
 }
@@ -148,7 +167,11 @@ export function editItem(state, listId, itemId, text) {
 export function deleteItem(state, listId, itemId) {
   return {
     ...state,
-    lists: state.lists.map((l) => (l.id === listId ? { ...l, items: l.items.filter((it) => it.id !== itemId) } : l)),
+    lists: state.lists.map((l) =>
+      l.id === listId && l.items.some((it) => it.id === itemId)
+        ? { ...l, items: l.items.filter((it) => it.id !== itemId), deletedItemIds: addTombstone(l.deletedItemIds, itemId), updatedAt: nowIso() }
+        : l
+    ),
   };
 }
 
@@ -205,6 +228,7 @@ export function normalizeState(raw) {
           lisbonDate: parts.lisbonDate,
           lisbonTime: parts.lisbonTime,
           outcome: OUTCOMES.includes(r.outcome) ? r.outcome : null,
+          updatedAt: validIso(r.updatedAt) || r.timestampIso || null,
         };
       });
   }
@@ -220,9 +244,14 @@ export function normalizeState(raw) {
               .filter((it) => it && String(it.text ?? "").trim())
               .map((it) => ({ id: String(it.id ?? newId()), text: String(it.text).trim() }))
           : [],
+        updatedAt: validIso(l.updatedAt),
+        deletedItemIds: normalizeTombstones(l.deletedItemIds),
       }));
   }
-  s.npCloses = normalizeNpCloses(raw.npCloses);
+  s.npCloses = normalizeNpCloses(raw.npCloses ?? raw.npLogs);
+  s.deletedRollIds = normalizeTombstones(raw.deletedRollIds);
+  s.deletedListIds = normalizeTombstones(raw.deletedListIds);
+  s.deletedNpLogDates = normalizeTombstones(raw.deletedNpLogDates, true);
   s.importedNp = normalizeImportedNp(raw.importedNp);
   return s;
 }
@@ -279,6 +308,7 @@ export function normalizeNpCloses(arr) {
       verdict: c.verdict,
       rankAfter: romanToInt(c.rankAfter) ? c.rankAfter : null,
       note: String(c.note ?? "").trim(),
+      updatedAt: validIso(c.updatedAt),
     }));
 }
 
@@ -566,9 +596,25 @@ export function validateImport(parsed) {
   };
 }
 
-// Remove one phone-logged NP close by id. Seed entries are not stored here, so they cannot be deleted.
+// Remove one phone-logged NP close by id, leaving a tombstone so sync does not bring it back.
+// Imported history entries are not stored here, so they cannot be deleted.
 export function deleteLocalNpClose(state, id) {
-  return { ...state, npCloses: (state.npCloses || []).filter((c) => c.id !== id) };
+  const gone = (state.npCloses || []).find((c) => c.id === id);
+  return {
+    ...state,
+    npCloses: (state.npCloses || []).filter((c) => c.id !== id),
+    deletedNpLogDates: gone ? addTombstone(state.deletedNpLogDates, gone.date, true) : (state.deletedNpLogDates || []),
+  };
+}
+
+// Remove one roll by id, leaving a tombstone so sync does not bring it back.
+export function deleteRoll(state, id) {
+  const existed = (state.rolls || []).some((r) => r.id === id);
+  return {
+    ...state,
+    rolls: (state.rolls || []).filter((r) => r.id !== id),
+    deletedRollIds: existed ? addTombstone(state.deletedRollIds, id) : (state.deletedRollIds || []),
+  };
 }
 
 // Question text for tiebreaking a picked list item.
@@ -667,6 +713,9 @@ export function exportJsonPayload(state, now = new Date()) {
     lists: state.lists || [],
     npCloses: state.npCloses || [],
     importedNp: normalizeImportedNp(state.importedNp),
+    deletedRollIds: state.deletedRollIds || [],
+    deletedListIds: state.deletedListIds || [],
+    deletedNpLogDates: state.deletedNpLogDates || [],
   };
 }
 
@@ -676,4 +725,226 @@ export function npImportMessage(seed) {
   const rank = computeNpStats(s.entries).currentRank || s.currentRank;
   const n = s.entries.length;
   return "Imported " + n + " NP " + (n === 1 ? "entry" : "entries") + (rank ? " (rank " + rank + ")" : "") + ".";
+}
+
+// ---- Sync helpers (two-way merge with a private remote copy) ----
+
+function validIso(v) {
+  return typeof v === "string" && !isNaN(Date.parse(v)) ? v : null;
+}
+
+function timeOf(v) {
+  const t = v ? Date.parse(v) : NaN;
+  return isNaN(t) ? 0 : t;
+}
+
+// Tombstones are { id, deletedAt } (or { date, deletedAt } for NP closes). Plain strings are accepted too.
+export function normalizeTombstones(arr, byDate = false) {
+  if (!Array.isArray(arr)) return [];
+  const key = byDate ? "date" : "id";
+  const map = new Map();
+  for (const t of arr) {
+    let k = null;
+    let at = null;
+    if (typeof t === "string") k = t;
+    else if (t && typeof t === "object") {
+      k = t[key] ?? t.id ?? t.date;
+      at = validIso(t.deletedAt);
+    }
+    if (typeof k !== "string" || !k) continue;
+    if (byDate && !/^\d{4}-\d{2}-\d{2}$/.test(k)) continue;
+    const prev = map.get(k);
+    if (!prev || timeOf(at) > timeOf(prev.deletedAt)) map.set(k, { [key]: k, deletedAt: at });
+  }
+  return [...map.values()];
+}
+
+export function addTombstone(arr, key, byDate = false, now = new Date()) {
+  const field = byDate ? "date" : "id";
+  const rest = normalizeTombstones(arr, byDate).filter((t) => t[field] !== key);
+  return [...rest, { [field]: key, deletedAt: now.toISOString() }];
+}
+
+function unionTombstones(a, b, byDate = false) {
+  return normalizeTombstones([...(a || []), ...(b || [])], byDate);
+}
+
+// A tombstone removes an item unless the item was changed after the deletion.
+function isTombstoned(tomb, itemTime) {
+  if (!tomb) return false;
+  if (!tomb.deletedAt) return true;
+  return timeOf(itemTime) <= timeOf(tomb.deletedAt);
+}
+
+function tombMap(arr, byDate = false) {
+  const m = new Map();
+  for (const t of arr) m.set(byDate ? t.date : t.id, t);
+  return m;
+}
+
+function rollTime(r) {
+  return r.updatedAt || r.timestampIso || null;
+}
+
+function mergeRolls(local, remote, tombs) {
+  const byId = new Map();
+  for (const r of remote) byId.set(r.id, r);
+  for (const r of local) {
+    const other = byId.get(r.id);
+    if (!other) { byId.set(r.id, r); continue; }
+    const tl = timeOf(rollTime(r));
+    const tr = timeOf(rollTime(other));
+    let pick;
+    if (tl !== tr) pick = tl > tr ? r : other;
+    else if ((r.outcome == null) !== (other.outcome == null)) pick = r.outcome != null ? r : other;
+    else pick = r;
+    byId.set(r.id, pick);
+  }
+  return [...byId.values()]
+    .filter((r) => !isTombstoned(tombs.get(r.id), rollTime(r)))
+    .sort((a, b) => timeOf(b.timestampIso) - timeOf(a.timestampIso));
+}
+
+function mergeItems(a, b, deleted, fallbackA, fallbackB) {
+  const byId = new Map();
+  for (const it of b) byId.set(it.id, { ...it, updatedAt: it.updatedAt || fallbackB });
+  for (const it of a) {
+    const mine = { ...it, updatedAt: it.updatedAt || fallbackA };
+    const other = byId.get(it.id);
+    if (!other || timeOf(mine.updatedAt) >= timeOf(other.updatedAt)) byId.set(it.id, mine);
+  }
+  // Keep the order of the newer list, then append items only found in the older one.
+  const order = [];
+  const newerFirst = timeOf(fallbackA) >= timeOf(fallbackB) ? [a, b] : [b, a];
+  for (const side of newerFirst) for (const it of side) if (!order.includes(it.id)) order.push(it.id);
+  return order
+    .map((id) => byId.get(id))
+    .filter((it) => it && !isTombstoned(deleted.get(it.id), it.updatedAt));
+}
+
+function mergeLists(local, remote, tombs) {
+  const byId = new Map();
+  for (const l of remote) byId.set(l.id, l);
+  for (const l of local) {
+    const other = byId.get(l.id);
+    if (!other) { byId.set(l.id, l); continue; }
+    const localNewer = timeOf(l.updatedAt) >= timeOf(other.updatedAt);
+    const newer = localNewer ? l : other;
+    const deletedItemIds = unionTombstones(l.deletedItemIds, other.deletedItemIds);
+    const merged = {
+      ...newer,
+      id: l.id,
+      name: newer.name,
+      items: mergeItems(l.items || [], other.items || [], tombMap(deletedItemIds), l.updatedAt, other.updatedAt),
+      deletedItemIds,
+      updatedAt: newer.updatedAt || null,
+    };
+    byId.set(l.id, merged);
+  }
+  return [...byId.values()].filter((l) => !isTombstoned(tombs.get(l.id), l.updatedAt));
+}
+
+function mergeNpLogs(local, remote, tombs) {
+  const byDate = new Map();
+  for (const c of remote) byDate.set(c.date, c);
+  for (const c of local) {
+    const other = byDate.get(c.date);
+    if (!other || timeOf(c.updatedAt) >= timeOf(other.updatedAt)) byDate.set(c.date, c);
+  }
+  return [...byDate.values()]
+    .filter((c) => !isTombstoned(tombs.get(c.date), c.updatedAt))
+    .sort((a, b) => a.date.localeCompare(b.date));
+}
+
+// The sync document stored remotely (sync/state.json shape).
+export function toSyncDoc(state, now = new Date()) {
+  const s = normalizeState(state);
+  return {
+    version: 1,
+    updatedAt: now.toISOString(),
+    rolls: s.rolls,
+    deletedRollIds: s.deletedRollIds,
+    lists: s.lists,
+    deletedListIds: s.deletedListIds,
+    npLogs: s.npCloses,
+    deletedNpLogDates: s.deletedNpLogDates,
+  };
+}
+
+export function emptySyncDoc() {
+  return { version: 1, updatedAt: null, rolls: [], deletedRollIds: [], lists: [], deletedListIds: [], npLogs: [], deletedNpLogDates: [] };
+}
+
+// Merge local app state with a remote sync document. Returns a new app state.
+// importedNp (NP history) is kept from the local state; it is synced separately.
+export function mergeSyncState(localState, remoteState) {
+  const local = normalizeState(localState);
+  const remote = normalizeState(remoteState && typeof remoteState === "object" ? remoteState : {});
+  const deletedRollIds = unionTombstones(local.deletedRollIds, remote.deletedRollIds);
+  const deletedListIds = unionTombstones(local.deletedListIds, remote.deletedListIds);
+  const deletedNpLogDates = unionTombstones(local.deletedNpLogDates, remote.deletedNpLogDates, true);
+  return {
+    ...local,
+    rolls: mergeRolls(local.rolls, remote.rolls, tombMap(deletedRollIds)),
+    lists: mergeLists(local.lists, remote.lists, tombMap(deletedListIds)),
+    npCloses: mergeNpLogs(local.npCloses, remote.npCloses, tombMap(deletedNpLogDates, true)),
+    deletedRollIds,
+    deletedListIds,
+    deletedNpLogDates,
+    importedNp: local.importedNp,
+  };
+}
+
+// Compare the synced parts of two states or docs, ignoring updatedAt stamps on the document itself.
+export function syncContentEquals(a, b) {
+  const pick = (x) => {
+    const d = toSyncDoc(x && typeof x === "object" ? x : {});
+    const strip = (arr) => arr.map((t) => ({ ...t }));
+    return JSON.stringify({
+      rolls: [...d.rolls].sort((p, q) => p.id.localeCompare(q.id)),
+      lists: [...d.lists].sort((p, q) => p.id.localeCompare(q.id)),
+      npLogs: d.npLogs,
+      deletedRollIds: strip(d.deletedRollIds).sort((p, q) => p.id.localeCompare(q.id)),
+      deletedListIds: strip(d.deletedListIds).sort((p, q) => p.id.localeCompare(q.id)),
+      deletedNpLogDates: strip(d.deletedNpLogDates).sort((p, q) => p.date.localeCompare(q.date)),
+    });
+  };
+  return pick(a) === pick(b);
+}
+
+// UTF-8 safe base64 (Portuguese accents and emoji survive).
+export function encodeUtf8Base64(str) {
+  const bytes = new TextEncoder().encode(String(str));
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(bin);
+}
+
+export function decodeUtf8Base64(b64) {
+  const bin = atob(String(b64 ?? "").replace(/\s+/g, ""));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new TextDecoder().decode(bytes);
+}
+
+// Parse pasted or fetched JSON text. Returns { ok, kind, parsed, error }.
+export function parseImportJson(text) {
+  let parsed;
+  try {
+    parsed = JSON.parse(String(text ?? ""));
+  } catch {
+    return { ok: false, kind: "unknown", parsed: null, error: "That is not valid JSON. Nothing was changed." };
+  }
+  const kind = classifyImport(parsed);
+  if (kind === "np-seed") {
+    const check = validateNpSeedImport(parsed);
+    return { ok: check.ok, kind, parsed, error: check.error };
+  }
+  if (kind === "backup") {
+    const check = validateImport(parsed);
+    return { ok: check.ok, kind, parsed, error: check.error };
+  }
+  return { ok: false, kind, parsed, error: "This is not a Productivity Dice backup or NP history. Nothing was changed." };
 }

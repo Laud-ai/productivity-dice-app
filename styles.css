@@ -406,3 +406,12 @@ input[type="date"] {
 
 .np-starter { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border, #2d323d); }
 .np-starter .empty { margin: 0 0 8px; }
+
+.sync-indicator { margin-left: auto; font-size: 12px; color: var(--muted, #a3abba); white-space: nowrap; }
+.sync-indicator.error { color: var(--danger, #fb7185); }
+.topbar { display: flex; align-items: center; gap: 8px; }
+.paste-json { margin-top: 12px; }
+.paste-json summary { cursor: pointer; min-height: 44px; display: flex; align-items: center; }
+.paste-json textarea, #sync-form input { width: 100%; box-sizing: border-box; margin: 6px 0 10px; }
+#sync-form label { display: block; margin-top: 6px; }
+#sync-card code { font-size: 0.9em; }

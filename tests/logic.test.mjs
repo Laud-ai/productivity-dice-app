@@ -81,6 +81,7 @@ test("makeRoll logs all fields", () => {
     lisbonTime: "00:19:05",
     lisbonDate: "2026-12-26",
     outcome: null,
+    updatedAt: "2026-12-26T00:19:05.000Z",
   });
 });
 
@@ -479,4 +480,233 @@ test("zero personal strings across the public project", () => {
     if (nameRe.test(txt)) bad.push(f + ": name");
   }
   assert.deepEqual(bad, []);
+});
+
+// ---- Sync ----
+import {
+  mergeSyncState, toSyncDoc, encodeUtf8Base64, decodeUtf8Base64, parseImportJson,
+  deleteRoll, exportJsonPayload as exportBackupJson,
+} from "../logic.js";
+import { syncStateTwoWay, pullNpHistory, validateRepoSlug } from "../sync.js";
+
+function syncRoll(id, iso, outcome = null, updatedAt = iso) {
+  const r = makeRoll("Question " + id + "?", 4, new Date(iso), id);
+  r.outcome = outcome;
+  r.updatedAt = updatedAt;
+  return r;
+}
+
+test("mergeSyncState: roll union, newer updatedAt wins, outcome tag kept on tie", () => {
+  const local = { ...emptyState(), rolls: [syncRoll("a", "2026-01-01T10:00:00Z"), syncRoll("b", "2026-01-01T11:00:00Z", null, "2026-01-01T11:00:00Z")] };
+  const remote = { rolls: [syncRoll("b", "2026-01-01T11:00:00Z", "followed", "2026-01-01T12:00:00Z"), syncRoll("c", "2026-01-01T12:00:00Z")], npLogs: [] };
+  const m = mergeSyncState(local, remote);
+  assert.deepEqual(m.rolls.map((r) => r.id).sort(), ["a", "b", "c"]);
+  assert.equal(m.rolls.find((r) => r.id === "b").outcome, "followed");
+
+  const tieLocal = { ...emptyState(), rolls: [syncRoll("t", "2026-01-02T10:00:00Z", "negotiated")] };
+  const tieRemote = { rolls: [syncRoll("t", "2026-01-02T10:00:00Z", null)] };
+  assert.equal(mergeSyncState(tieLocal, tieRemote).rolls[0].outcome, "negotiated");
+  assert.equal(mergeSyncState({ ...emptyState(), rolls: [syncRoll("t", "2026-01-02T10:00:00Z", null)] }, { rolls: [syncRoll("t", "2026-01-02T10:00:00Z", "followed")] }).rolls[0].outcome, "followed");
+});
+
+test("mergeSyncState: deleted rolls, lists and NP closes do not come back", () => {
+  let local = { ...emptyState(), rolls: [syncRoll("a", "2026-01-01T10:00:00Z"), syncRoll("b", "2026-01-01T11:00:00Z")] };
+  local = deleteRoll(local, "a");
+  assert.equal(local.deletedRollIds.length, 1);
+  const remote = { rolls: [syncRoll("a", "2026-01-01T10:00:00Z"), syncRoll("b", "2026-01-01T11:00:00Z")] };
+  assert.deepEqual(mergeSyncState(local, remote).rolls.map((r) => r.id), ["b"]);
+  // Remote carries the tombstone, local still has the roll: still deleted.
+  assert.deepEqual(mergeSyncState({ ...emptyState(), rolls: remote.rolls }, { rolls: [], deletedRollIds: local.deletedRollIds }).rolls.map((r) => r.id), ["b"]);
+
+  let ls = addList(emptyState(), "Chores", "L1");
+  ls = addList(ls, "Errands", "L2");
+  ls = deleteList(ls, "L1");
+  const remoteLists = { lists: [{ id: "L1", name: "Chores", items: [] }, { id: "L2", name: "Errands", items: [] }] };
+  assert.deepEqual(mergeSyncState(ls, remoteLists).lists.map((l) => l.id), ["L2"]);
+
+  let np = { ...emptyState(), npCloses: [{ id: "n1", date: "2026-01-03", verdict: "UP", rankAfter: "II", note: "", updatedAt: "2026-01-03T22:00:00Z" }] };
+  np = deleteLocalNpClose(np, "n1");
+  const remoteNp = { npLogs: [{ id: "n1", date: "2026-01-03", verdict: "UP", rankAfter: "II", note: "", updatedAt: "2026-01-03T22:00:00Z" }] };
+  assert.deepEqual(mergeSyncState(np, remoteNp).npCloses, []);
+  // Logging the same date again after the deletion is kept.
+  const again = { ...np, npCloses: [{ id: "n2", date: "2026-01-03", verdict: "HOLD", rankAfter: "II", note: "", updatedAt: "2099-01-01T00:00:00Z" }] };
+  assert.equal(mergeSyncState(again, remoteNp).npCloses.length, 1);
+});
+
+test("mergeSyncState: lists merge by id, newer name wins, items union, item deletion sticks", () => {
+  let local = addList(emptyState(), "Chores", "L1");
+  local = addItems(local, "L1", ["Wash dishes"], () => "i1");
+  local.lists[0].updatedAt = "2026-01-01T10:00:00Z";
+  local.lists[0].items[0].updatedAt = "2026-01-01T10:00:00Z";
+  const remote = { lists: [
+    { id: "L1", name: "Home chores", updatedAt: "2026-01-02T10:00:00Z", items: [{ id: "i1", text: "Wash dishes", updatedAt: "2026-01-01T10:00:00Z" }, { id: "i2", text: "Laundry", updatedAt: "2026-01-02T10:00:00Z" }] },
+    { id: "L3", name: "Reading", updatedAt: "2026-01-02T10:00:00Z", items: [] },
+  ] };
+  const m = mergeSyncState(local, remote);
+  assert.deepEqual(m.lists.map((l) => l.id).sort(), ["L1", "L3"]);
+  const l1 = m.lists.find((l) => l.id === "L1");
+  assert.equal(l1.name, "Home chores");
+  assert.deepEqual(l1.items.map((i) => i.id).sort(), ["i1", "i2"]);
+
+  let del = { ...local, lists: [{ ...local.lists[0], items: [], deletedItemIds: [{ id: "i1", deletedAt: "2026-01-03T10:00:00Z" }], updatedAt: "2026-01-03T10:00:00Z" }] };
+  const m2 = mergeSyncState(del, remote);
+  assert.deepEqual(m2.lists.find((l) => l.id === "L1").items.map((i) => i.id), ["i2"]);
+});
+
+test("mergeSyncState: NP closes merge by date, newer wins, imported NP history kept", () => {
+  const local = { ...emptyState(), npCloses: [
+    { id: "a", date: "2026-01-01", verdict: "UP", rankAfter: "I", note: "local", updatedAt: "2026-01-01T20:00:00Z" },
+    { id: "b", date: "2026-01-02", verdict: "HOLD", rankAfter: "I", note: "", updatedAt: "2026-01-02T20:00:00Z" },
+  ] };
+  local.importedNp = normalizeImportedNp(fixtureSeedFile());
+  const remote = { npLogs: [
+    { id: "c", date: "2026-01-02", verdict: "DOWN", rankAfter: "I", note: "remote newer", updatedAt: "2026-01-02T23:00:00Z" },
+    { id: "d", date: "2026-01-03", verdict: "UP", rankAfter: "II", note: "", updatedAt: "2026-01-03T23:00:00Z" },
+  ] };
+  const m = mergeSyncState(local, remote);
+  assert.deepEqual(m.npCloses.map((c) => c.date + ":" + c.verdict), ["2026-01-01:UP", "2026-01-02:DOWN", "2026-01-03:UP"]);
+  assert.equal(m.importedNp.entries.length, 8);
+  const doc = toSyncDoc(m);
+  assert.deepEqual(Object.keys(doc), ["version", "updatedAt", "rolls", "deletedRollIds", "lists", "deletedListIds", "npLogs", "deletedNpLogDates"]);
+  assert.equal(doc.npLogs.length, 3);
+});
+
+test("UTF-8 base64 round trip keeps Portuguese accents and emoji", () => {
+  const text = "Ação, café, manhã, coração 🎲 \"quoted\"\nsecond line";
+  const b64 = encodeUtf8Base64(text);
+  assert.equal(decodeUtf8Base64(b64), text);
+  // GitHub wraps base64 at 60 characters with newlines.
+  const wrapped = b64.replace(/(.{8})/g, "$1\n");
+  assert.equal(decodeUtf8Base64(wrapped), text);
+});
+
+test("JSON backup and Markdown export never include sync settings or a token", () => {
+  const st = { ...emptyState(), rolls: [syncRoll("a", "2026-01-01T10:00:00Z")] };
+  const fakeToken = "github_" + "pat_" + "EXAMPLEONLY";
+  const withLeak = { ...st, sync: { repo: "example-user/example-private", token: fakeToken } };
+  const json = JSON.stringify(exportBackupJson(withLeak));
+  assert.ok(!json.includes(fakeToken));
+  assert.ok(!json.includes("example-private"));
+  assert.ok(!json.includes("token"));
+  const md = exportMarkdown(withLeak);
+  assert.ok(!md.includes(fakeToken) && !md.includes("example-private"));
+});
+
+test("parseImportJson handles NP history, backups and invalid JSON", () => {
+  const seed = parseImportJson(JSON.stringify(fixtureSeedFile()));
+  assert.equal(seed.ok, true);
+  assert.equal(seed.kind, "np-seed");
+  const backup = parseImportJson(JSON.stringify({ app: "productivity-dice", rolls: [], lists: [], npCloses: [] }));
+  assert.equal(backup.ok, true);
+  assert.equal(backup.kind, "backup");
+  const bad = parseImportJson("{not json");
+  assert.equal(bad.ok, false);
+  assert.ok(bad.error.includes("Nothing was changed"));
+  assert.equal(parseImportJson(JSON.stringify({ hello: "world" })).ok, false);
+  assert.equal(parseImportJson(JSON.stringify({ type: "np-history-seed", entries: [{ date: "x", verdict: "UP" }] })).ok, false);
+});
+
+test("repo slug validation", () => {
+  assert.equal(validateRepoSlug("example-user/example-private"), true);
+  assert.equal(validateRepoSlug(" owner/repo "), true);
+  for (const bad of ["", "owner", "owner/", "/repo", "a/b/c", "own er/repo", "https://github.com/a/b"]) assert.equal(validateRepoSlug(bad), false, bad);
+});
+
+// In-memory GitHub Contents API mock.
+function mockGithub(initial = {}) {
+  const files = { ...initial };
+  const calls = [];
+  let shaN = 1;
+  const hooks = { beforePut: null };
+  const b64 = (s) => encodeUtf8Base64(s);
+  async function fetchImpl(url, opts = {}) {
+    const path = url.split("/contents/")[1];
+    const method = opts.method || "GET";
+    calls.push({ method, path, headers: opts.headers, cache: opts.cache });
+    if (method === "GET") {
+      if (!(path in files)) return { ok: false, status: 404, json: async () => ({}) };
+      return { ok: true, status: 200, json: async () => ({ sha: files[path].sha, content: b64(files[path].text).replace(/(.{60})/g, "$1\n") }) };
+    }
+    if (method === "PUT") {
+      if (hooks.beforePut) await hooks.beforePut(path);
+      const body = JSON.parse(opts.body);
+      const cur = files[path];
+      if (cur && body.sha !== cur.sha) return { ok: false, status: 409, json: async () => ({}) };
+      if (!cur && body.sha) return { ok: false, status: 422, json: async () => ({}) };
+      files[path] = { sha: "sha" + ++shaN, text: decodeUtf8Base64(body.content), message: body.message };
+      return { ok: true, status: cur ? 200 : 201, json: async () => ({}) };
+    }
+    return { ok: false, status: 405, json: async () => ({}) };
+  }
+  return { files, calls, hooks, fetchImpl };
+}
+
+const CFG = { repo: "example-user/example-private", token: "fake-token-for-tests" };
+
+test("syncStateTwoWay: pull remote roll, push merged state", async () => {
+  const remoteDoc = { version: 1, updatedAt: null, rolls: [syncRoll("remote1", "2026-01-01T09:00:00Z")], deletedRollIds: [], lists: [], deletedListIds: [], npLogs: [], deletedNpLogDates: [] };
+  const gh = mockGithub({ "sync/state.json": { sha: "sha1", text: JSON.stringify(remoteDoc) } });
+  const local = { ...emptyState(), rolls: [syncRoll("local1", "2026-01-01T10:00:00Z", null)] };
+  local.rolls[0].question = "Ação?";
+  const res = await syncStateTwoWay(CFG, local, gh.fetchImpl);
+  assert.equal(res.pushed, true);
+  assert.equal(res.pulled, true);
+  assert.deepEqual(res.mergedState.rolls.map((r) => r.id), ["local1", "remote1"]);
+  const stored = JSON.parse(gh.files["sync/state.json"].text);
+  assert.deepEqual(stored.rolls.map((r) => r.id), ["local1", "remote1"]);
+  assert.equal(stored.rolls[0].question, "Ação?");
+  assert.equal(gh.files["sync/state.json"].message, "Sync state from Productivity Dice PWA");
+  const get = gh.calls.find((c) => c.method === "GET");
+  assert.equal(get.cache, "no-store");
+  assert.equal(get.headers.Authorization, "Bearer " + CFG.token);
+  assert.equal(get.headers["X-GitHub-Api-Version"], "2022-11-28");
+
+  // Second sync with nothing new does not push again.
+  const putsBefore = gh.calls.filter((c) => c.method === "PUT").length;
+  const res2 = await syncStateTwoWay(CFG, res.mergedState, gh.fetchImpl);
+  assert.equal(res2.pushed, false);
+  assert.equal(gh.calls.filter((c) => c.method === "PUT").length, putsBefore);
+});
+
+test("syncStateTwoWay: 404 creates sync/state.json", async () => {
+  const gh = mockGithub();
+  const local = { ...emptyState(), rolls: [syncRoll("local1", "2026-01-01T10:00:00Z")] };
+  const res = await syncStateTwoWay(CFG, local, gh.fetchImpl);
+  assert.equal(res.pushed, true);
+  assert.equal(res.pulled, false);
+  assert.deepEqual(JSON.parse(gh.files["sync/state.json"].text).rolls.map((r) => r.id), ["local1"]);
+});
+
+test("syncStateTwoWay: 409 SHA conflict re-fetches, re-merges and retries", async () => {
+  const base = { version: 1, updatedAt: null, rolls: [], deletedRollIds: [], lists: [], deletedListIds: [], npLogs: [], deletedNpLogDates: [] };
+  const gh = mockGithub({ "sync/state.json": { sha: "sha1", text: JSON.stringify(base) } });
+  let conflicted = false;
+  gh.hooks.beforePut = async () => {
+    if (conflicted) return;
+    conflicted = true;
+    // Another device writes a roll between our GET and PUT.
+    const other = { ...base, rolls: [syncRoll("other-device", "2026-01-01T08:00:00Z")] };
+    gh.files["sync/state.json"] = { sha: "sha-other", text: JSON.stringify(other) };
+  };
+  const local = { ...emptyState(), rolls: [syncRoll("local1", "2026-01-01T10:00:00Z")] };
+  const res = await syncStateTwoWay(CFG, local, gh.fetchImpl);
+  assert.equal(res.pushed, true);
+  assert.deepEqual(res.mergedState.rolls.map((r) => r.id).sort(), ["local1", "other-device"]);
+  assert.deepEqual(JSON.parse(gh.files["sync/state.json"].text).rolls.map((r) => r.id).sort(), ["local1", "other-device"]);
+  assert.equal(gh.calls.filter((c) => c.method === "PUT").length, 2);
+  assert.equal(gh.calls.filter((c) => c.method === "GET").length, 2);
+});
+
+test("syncStateTwoWay: auth errors surface the status", async () => {
+  const fetchImpl = async () => ({ ok: false, status: 401, json: async () => ({}) });
+  await assert.rejects(() => syncStateTwoWay(CFG, emptyState(), fetchImpl), (e) => e.status === 401);
+});
+
+test("pullNpHistory: returns seed, handles 404", async () => {
+  const gh = mockGithub({ "sync/np.json": { sha: "n1", text: JSON.stringify(fixtureSeedFile()) } });
+  const r = await pullNpHistory(CFG, gh.fetchImpl);
+  assert.equal(r.found, true);
+  assert.equal(r.seed.entries.length, 8);
+  const none = await pullNpHistory(CFG, mockGithub().fetchImpl);
+  assert.equal(none.found, false);
 });

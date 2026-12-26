@@ -36,7 +36,16 @@ import {
   npImportMessage,
   analyzeUpDayPatterns,
   buildChartModel,
+  deleteRoll,
+  parseImportJson,
 } from "./logic.js";
+import {
+  SYNC_STORAGE_KEY,
+  validateRepoSlug,
+  pullNpHistory,
+  syncStateTwoWay,
+  describeSyncError,
+} from "./sync.js";
 import { NP_SEED } from "./np-seed.js";
 
 const $ = (sel) => document.querySelector(sel);
@@ -53,12 +62,13 @@ function load() {
   }
 }
 
-function save() {
+function save(options = {}) {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
   } catch {
     alert("Could not save on this device. Storage may be full or blocked.");
   }
+  if (options.sync !== false) scheduleSync();
 }
 
 function tone(roll) {
@@ -212,7 +222,7 @@ function renderHistory() {
     if (pendingDelete === r.id) del.classList.add("confirm");
     del.addEventListener("click", () => {
       if (pendingDelete === r.id) {
-        state.rolls = state.rolls.filter((x) => x.id !== r.id);
+        state = deleteRoll(state, r.id);
         if (latestId === r.id) latestId = null;
         pendingDelete = null;
         save();
@@ -496,40 +506,33 @@ $("#copy-md").addEventListener("click", async () => {
   }
 });
 
-async function handleImportFile(file) {
-  const status = $("#data-status");
-  let parsed;
-  try {
-    parsed = JSON.parse(await file.text());
-  } catch {
-    status.textContent = "That file is not valid JSON. Nothing was changed.";
-    return;
-  }
+// Import parsed JSON (from a file or pasted text). Same rules for both.
+async function importParsed(parsed, status) {
   const kind = classifyImport(parsed);
 
   if (kind === "np-seed") {
     const check = validateNpSeedImport(parsed);
     if (!check.ok) {
       status.textContent = check.error;
-      return;
+      return false;
     }
     const existing = (state.importedNp && state.importedNp.entries) || [];
     if (existing.length && !confirm("Replace the " + existing.length + " imported NP entries on this device with the " + check.seed.entries.length + " entries in this file?\n\nRolls, lists and closes logged here are kept.")) {
       status.textContent = "Import cancelled. Nothing was changed.";
-      return;
+      return false;
     }
     state = applyNpSeedImport(state, check.seed);
-    save();
+    save({ sync: false });
     renderDataSummary();
     renderNp();
     status.textContent = npImportMessage(check.seed);
-    return;
+    return true;
   }
 
   const check = validateImport(parsed);
   if (!check.ok) {
     status.textContent = check.error;
-    return;
+    return false;
   }
   const incoming = applyBackupImport(state, parsed);
   const npCount = incoming.importedNp.entries.length;
@@ -539,7 +542,7 @@ async function handleImportFile(file) {
     "OK replaces current data. Cancel keeps current data.";
   if (!confirm(msg)) {
     status.textContent = "Import cancelled. Nothing was changed.";
-    return;
+    return false;
   }
   state = incoming;
   latestId = null;
@@ -554,7 +557,35 @@ async function handleImportFile(file) {
   renderDataSummary();
   renderNp();
   status.textContent = "Import done.";
+  return true;
 }
+
+async function importText(text, status) {
+  const parsed = parseImportJson(text);
+  if (parsed.parsed == null) {
+    status.textContent = parsed.error;
+    return false;
+  }
+  return importParsed(parsed.parsed, status);
+}
+
+async function handleImportFile(file) {
+  await importText(await file.text(), $("#data-status"));
+}
+
+$("#paste-json-import").addEventListener("click", async () => {
+  const ta = $("#paste-json-text");
+  const status = $("#paste-status");
+  if (!ta.value.trim()) {
+    status.textContent = "Paste JSON text first.";
+    return;
+  }
+  const ok = await importText(ta.value, status);
+  if (ok) {
+    ta.value = "";
+    $("#data-status").textContent = status.textContent;
+  }
+});
 
 $("#import-file").addEventListener("change", async (e) => {
   const file = e.target.files && e.target.files[0];
@@ -916,7 +947,7 @@ $("#np-form").addEventListener("submit", (e) => {
   const existing = npEntries().find((x) => x.date === date);
   if (existing && !confirm(date + " already has a close (" + existing.verdict + ", " + existing.rankAfter + ", " + (existing.source === "local" ? "logged here" : "from the log") + "). Replace it with this one?")) return;
   state.npCloses = (state.npCloses || []).filter((c) => c.date !== date);
-  state.npCloses.push({ id: newId(), date, verdict: npVerdictChoice, rankAfter: rank, note: $("#np-note").value.trim() });
+  state.npCloses.push({ id: newId(), date, verdict: npVerdictChoice, rankAfter: rank, note: $("#np-note").value.trim(), updatedAt: new Date().toISOString() });
   save();
   status.textContent = "Saved " + date + ": " + npVerdictChoice + ", " + rank + ".";
   $("#np-note").value = "";
@@ -954,4 +985,181 @@ if ("serviceWorker" in navigator) {
   window.addEventListener("load", () => {
     navigator.serviceWorker.register("./sw.js").catch(() => {});
   });
+}
+
+// ---------- Private GitHub sync ----------
+let syncCfg = loadSyncCfg();
+let syncTimer = null;
+let syncRunning = false;
+let syncAgain = false;
+let lastSyncState = "idle";
+
+function loadSyncCfg() {
+  try {
+    const raw = localStorage.getItem(SYNC_STORAGE_KEY);
+    if (!raw) return null;
+    const c = JSON.parse(raw);
+    if (c && validateRepoSlug(c.repo) && typeof c.token === "string" && c.token) return { repo: c.repo, token: c.token, lastSyncIso: c.lastSyncIso || null };
+  } catch {}
+  return null;
+}
+
+function storeSyncCfg() {
+  try {
+    if (syncCfg) localStorage.setItem(SYNC_STORAGE_KEY, JSON.stringify(syncCfg));
+    else localStorage.removeItem(SYNC_STORAGE_KEY);
+  } catch {}
+}
+
+function hhmm(iso) {
+  return lisbonParts(new Date(iso)).lisbonTime.slice(0, 5);
+}
+
+function setSyncStatus(kind, text) {
+  lastSyncState = kind;
+  const line = $("#sync-status");
+  if (line) line.textContent = text;
+  const ind = $("#sync-indicator");
+  if (!ind) return;
+  ind.classList.toggle("error", kind === "error");
+  if (!syncCfg && kind !== "error") { ind.hidden = true; return; }
+  ind.hidden = false;
+  if (kind === "synced") ind.textContent = "Synced " + text.replace(/^Synced at /, "").replace(" Lisbon", "");
+  else if (kind === "syncing") ind.textContent = "Syncing...";
+  else if (kind === "offline") ind.textContent = "Offline";
+  else if (kind === "error") ind.textContent = "Sync error";
+  else ind.textContent = "";
+}
+
+function renderSyncPanel() {
+  const connected = !!syncCfg;
+  $("#sync-connect").textContent = connected ? "Sync Now" : "Connect & Sync";
+  $("#sync-disconnect").hidden = !connected;
+  if (connected) {
+    $("#sync-repo").value = syncCfg.repo;
+    $("#sync-token").value = "";
+    $("#sync-token").placeholder = "Token saved on this device";
+  } else {
+    $("#sync-token").placeholder = "github_pat_...";
+  }
+  if (!connected) setSyncStatus("idle", "Not connected (local only)");
+  else if (syncCfg.lastSyncIso && lastSyncState === "idle") setSyncStatus("synced", "Synced at " + hhmm(syncCfg.lastSyncIso) + " Lisbon");
+}
+
+function scheduleSync() {
+  if (!syncCfg) return;
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(() => runSync("auto"), 1500);
+}
+
+function applyMerged(merged) {
+  // Keep anything the user changed while the sync was running by merging once more.
+  const next = merged;
+  state = { ...next, importedNp: state.importedNp || next.importedNp };
+  save({ sync: false });
+  renderHistory();
+  renderLists();
+  renderDataSummary();
+  renderNp();
+  if (latestId && !state.rolls.some((r) => r.id === latestId)) {
+    latestId = null;
+    $("#result").hidden = true;
+  }
+}
+
+async function runSync(reason) {
+  if (!syncCfg) return;
+  if (syncRunning) { syncAgain = true; return; }
+  if (!navigator.onLine) {
+    setSyncStatus("offline", "Offline (saved locally)");
+    return;
+  }
+  syncRunning = true;
+  setSyncStatus("syncing", "Syncing...");
+  const cfg = { repo: syncCfg.repo, token: syncCfg.token };
+  try {
+    let npNote = "";
+    try {
+      const np = await pullNpHistory(cfg);
+      if (np.found && np.seed) {
+        const before = JSON.stringify(state.importedNp);
+        const incoming = JSON.stringify(np.seed);
+        if (before !== incoming) {
+          state = applyNpSeedImport(state, np.seed);
+          save({ sync: false });
+          renderNp();
+          renderDataSummary();
+        }
+      } else {
+        npNote = " No sync/np.json in the repo yet.";
+      }
+    } catch (e) {
+      if (e && (e.status === 401 || e.status === 403 || e.status === 404)) throw e;
+      npNote = " NP history not updated.";
+    }
+    const snapshot = JSON.stringify(state);
+    const result = await syncStateTwoWay(cfg, state);
+    // If local data changed during the request, merge the result with the latest local state.
+    let merged = result.mergedState;
+    if (JSON.stringify(state) !== snapshot) {
+      const { mergeSyncState } = await import("./logic.js");
+      merged = mergeSyncState(state, merged);
+      syncAgain = true;
+    }
+    applyMerged(merged);
+    syncCfg.lastSyncIso = result.syncedAtIso;
+    storeSyncCfg();
+    setSyncStatus("synced", "Synced at " + hhmm(result.syncedAtIso) + " Lisbon");
+    if (npNote) $("#sync-status").textContent += "." + npNote;
+  } catch (e) {
+    const msg = describeSyncError(e);
+    setSyncStatus(msg.startsWith("Offline") ? "offline" : "error", msg);
+  } finally {
+    syncRunning = false;
+    if (syncAgain) {
+      syncAgain = false;
+      scheduleSync();
+    }
+  }
+  void reason;
+}
+
+$("#sync-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const repo = $("#sync-repo").value.trim();
+  const token = $("#sync-token").value.trim();
+  if (!validateRepoSlug(repo)) {
+    setSyncStatus("error", "Repo must look like owner/repo.");
+    return;
+  }
+  if (!token && !(syncCfg && syncCfg.repo === repo)) {
+    setSyncStatus("error", "Enter the token.");
+    return;
+  }
+  const useToken = token || syncCfg.token;
+  syncCfg = { repo, token: useToken, lastSyncIso: syncCfg ? syncCfg.lastSyncIso : null };
+  storeSyncCfg();
+  $("#sync-token").value = "";
+  renderSyncPanel();
+  runSync("manual");
+});
+
+$("#sync-disconnect").addEventListener("click", () => {
+  clearTimeout(syncTimer);
+  syncCfg = null;
+  try { localStorage.removeItem(SYNC_STORAGE_KEY); } catch {}
+  $("#sync-repo").value = "";
+  $("#sync-token").value = "";
+  lastSyncState = "idle";
+  renderSyncPanel();
+  $("#sync-indicator").hidden = true;
+});
+
+window.addEventListener("online", () => { if (syncCfg) runSync("online"); });
+window.addEventListener("offline", () => { if (syncCfg) setSyncStatus("offline", "Offline (saved locally)"); });
+
+renderSyncPanel();
+if (syncCfg) {
+  if (navigator.onLine) runSync("open");
+  else setSyncStatus("offline", "Offline (saved locally)");
 }

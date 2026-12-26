@@ -25,7 +25,7 @@ jobs:
       - name: Prepare site
         run: |
           mkdir -p _site
-          cp index.html styles.css app.js logic.js np-seed.js manifest.webmanifest sw.js icon.svg icon-192.png icon-512.png _site/
+          cp index.html styles.css app.js logic.js sync.js np-seed.js manifest.webmanifest sw.js icon.svg icon-192.png icon-512.png _site/
           touch _site/.nojekyll
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
