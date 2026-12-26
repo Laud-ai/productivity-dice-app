@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0f1115">
+  <meta name="color-scheme" content="dark">
+  <meta name="description" content="A practical decision tiebreaker and self-reflection log: roll a d6 on a question, pick a random task from your lists, and track your NP rank.">
+  <title>Productivity Dice</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icon-192.png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <h1 id="screen-title">Roll</h1>
+    <span class="topbar-note">Decision tiebreaker</span>
+  </header>
+
+  <main id="main">
+    <!-- TAB 1: ROLL -->
+    <section id="tab-roll" class="tab" aria-labelledby="screen-title">
+      <form id="roll-form" class="ask" autocomplete="off">
+        <label for="question" class="sr-only">Your question</label>
+        <div class="input-wrap">
+          <input id="question" name="question" type="text" enterkeyhint="go" maxlength="300"
+                 placeholder="Type a yes or no question" autocapitalize="sentences">
+          <button type="button" id="clear-question" class="icon-btn" aria-label="Clear question" hidden>&times;</button>
+        </div>
+        <button type="submit" id="roll-btn" class="btn primary big">
+          <span class="die-face" id="roll-die" aria-hidden="true">?</span>
+          <span>Roll d6</span>
+        </button>
+        <p id="roll-hint" class="hint" role="status"></p>
+      </form>
+
+      <article id="result" class="result" aria-live="polite" hidden>
+        <div class="result-main">
+          <div class="result-num" id="result-num"></div>
+          <div class="result-text">
+            <div class="result-label" id="result-label"></div>
+            <div class="result-question" id="result-question"></div>
+            <div class="result-time muted" id="result-time"></div>
+          </div>
+        </div>
+        <div class="tags" id="result-tags" role="group" aria-label="Outcome tag (optional)"></div>
+      </article>
+
+      <details class="scale">
+        <summary>Scale</summary>
+        <ol class="scale-list">
+          <li><b>1</b> absolutely not</li>
+          <li><b>2</b> no</li>
+          <li><b>3</b> no but close</li>
+          <li><b>4</b> yes but barely</li>
+          <li><b>5</b> yes</li>
+          <li><b>6</b> absolutely</li>
+        </ol>
+        <p class="muted small">The die is a practical tiebreaker for decisions you are unsure about. You always make the final call.</p>
+      </details>
+
+      <section class="history" aria-labelledby="history-title">
+        <div class="section-head">
+          <h2 id="history-title">Recent rolls</h2>
+          <span class="muted small" id="roll-count"></span>
+        </div>
+        <ul id="history-list" class="history-list"></ul>
+        <p id="history-empty" class="empty">No rolls yet. Your rolls will be logged here with the Lisbon time.</p>
+      </section>
+    </section>
+
+    <!-- TAB 2: LISTS -->
+    <section id="tab-lists" class="tab" hidden>
+      <div class="card meta-pick">
+        <button type="button" id="pick-all" class="btn primary big">Pick from ALL lists</button>
+        <div id="pick-all-result" class="pick-result" aria-live="polite" hidden>
+          <div class="pick-item" id="pick-all-item"></div>
+          <div class="pick-list muted" id="pick-all-list"></div>
+          <div class="pick-actions">
+            <button type="button" id="pick-all-again" class="btn">Pick again</button>
+            <button type="button" id="pick-all-ask" class="btn primary">Ask dice</button>
+          </div>
+        </div>
+      </div>
+
+      <form id="new-list-form" class="row" autocomplete="off">
+        <label for="new-list-name" class="sr-only">New list name</label>
+        <input id="new-list-name" type="text" placeholder="New list name (topic)" maxlength="80">
+        <button type="submit" class="btn">Add list</button>
+      </form>
+
+      <div id="lists"></div>
+      <p id="lists-empty" class="empty">No lists yet. Create a list for a topic, then add tasks or items to it. Nothing is prefilled.</p>
+    </section>
+
+    <!-- TAB 3: NP & INSIGHTS -->
+    <section id="tab-np" class="tab" hidden>
+      <div class="card rank-card">
+        <div class="rank-row">
+          <div class="rank-badge" id="np-rank" aria-label="Current NP rank"></div>
+          <div class="rank-info">
+            <div class="muted small">Current Noble Phantasm rank</div>
+            <div id="np-latest" class="np-latest"></div>
+            <div id="np-counts" class="np-counts"></div>
+          </div>
+        </div>
+        <details class="log-close" id="log-close">
+          <summary>+ Log NP close</summary>
+          <form id="np-form" autocomplete="off">
+            <label class="small muted" for="np-date">Date</label>
+            <input type="date" id="np-date" required>
+            <div class="verdict-pick" role="group" aria-label="Verdict">
+              <button type="button" class="btn vbtn" data-verdict="UP" aria-pressed="false">UP</button>
+              <button type="button" class="btn vbtn" data-verdict="HOLD" aria-pressed="false">HOLD</button>
+              <button type="button" class="btn vbtn" data-verdict="DOWN" aria-pressed="false">DOWN</button>
+            </div>
+            <div class="row rank-edit">
+              <label class="small muted" for="np-rank-after">Rank after</label>
+              <input type="text" id="np-rank-after" maxlength="8" autocapitalize="characters" placeholder="auto">
+            </div>
+            <p class="muted small" id="np-rank-hint"></p>
+            <label class="small muted" for="np-note">Short note (optional)</label>
+            <input type="text" id="np-note" maxlength="300" placeholder="What happened, what helped">
+            <button type="submit" class="btn primary full">Save close</button>
+            <p class="hint" id="np-form-status" role="status"></p>
+          </form>
+        </details>
+        <div id="np-starter" class="np-starter" hidden>
+          <p class="empty">No NP history loaded yet. Import your private NP JSON in Data below, or log your first close above.</p>
+          <button type="button" class="btn small-btn" data-open-import>Import NP JSON</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Rank over time</h2>
+        <div class="chart-scroll" id="np-chart"></div>
+        <div class="legend small muted">
+          <span><i class="dot up"></i>UP</span><span><i class="dot hold"></i>HOLD</span><span><i class="dot down"></i>DOWN</span><span><i class="dot gap"></i>not logged</span>
+        </div>
+        <p class="small" id="np-chart-detail" aria-live="polite">Tap a point to see that day.</p>
+      </div>
+
+      <div class="card">
+        <h2>Best stretches</h2>
+        <ul class="kv" id="np-stretches"></ul>
+      </div>
+
+      <div class="card">
+        <h2>What worked on UP days</h2>
+        <div id="np-up-days" class="scroll-list"></div>
+      </div>
+
+      <div class="card">
+        <h2>Question chains</h2>
+        <p class="muted small">Rolls made within 15 minutes of each other are grouped into one chain automatically.</p>
+        <div id="np-chains"></div>
+      </div>
+
+      <div class="card">
+        <h2>UP-day question order</h2>
+        <div id="np-patterns"></div>
+      </div>
+
+      <div class="card">
+        <h2>NP history</h2>
+        <div class="pills" role="group" aria-label="Filter history">
+          <button type="button" class="pill active" data-filter="All" aria-pressed="true">All</button>
+          <button type="button" class="pill" data-filter="UP" aria-pressed="false">UP</button>
+          <button type="button" class="pill" data-filter="HOLD" aria-pressed="false">HOLD</button>
+          <button type="button" class="pill" data-filter="DOWN" aria-pressed="false">DOWN</button>
+        </div>
+        <ul class="np-history" id="np-history"></ul>
+      </div>
+
+      <div class="card">
+        <h2>Data</h2>
+        <p class="muted small">Markdown includes dice rolls grouped in chains, topic lists, and NP closes logged on this phone. Import JSON accepts a full backup or a private NP history file. An NP history file adds your NP history without touching rolls, lists or closes logged here. Your data stays on this device. Export a backup now and then.</p>
+        <div class="stack">
+          <button type="button" id="export-json" class="btn">Download JSON</button>
+          <button type="button" id="export-md" class="btn">Download .md</button>
+          <button type="button" id="copy-md" class="btn">Copy Markdown</button>
+          <label class="btn file-btn" for="import-file">Import JSON</label>
+          <label class="btn file-btn" for="import-file">Import NP JSON</label>
+          <input type="file" id="import-file" accept="application/json,.json" hidden>
+        </div>
+        <p id="data-status" class="hint" role="status"></p>
+        <p class="muted small" id="data-summary"></p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="app-footer muted small">
+    A practical decision tiebreaker and self-reflection log. Works offline. Your data stays on your device.
+  </footer>
+
+  <nav class="tabbar" aria-label="Main">
+    <button type="button" class="tabbtn active" data-tab="roll" aria-current="page">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="4"/><circle cx="8.5" cy="8.5" r="1.6"/><circle cx="15.5" cy="15.5" r="1.6"/><circle cx="15.5" cy="8.5" r="1.6"/><circle cx="8.5" cy="15.5" r="1.6"/></svg>
+      <span>Roll</span>
+    </button>
+    <button type="button" class="tabbtn" data-tab="lists">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 6h13M8 12h13M8 18h13"/><circle cx="4" cy="6" r="1.4"/><circle cx="4" cy="12" r="1.4"/><circle cx="4" cy="18" r="1.4"/></svg>
+      <span>Lists</span>
+    </button>
+    <button type="button" class="tabbtn" data-tab="np">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19V5M4 19h16"/><path d="M7 15l4-5 3 3 5-7"/></svg>
+      <span>NP &amp; Insights</span>
+    </button>
+  </nav>
+
+  <dialog id="edit-dialog" class="dialog">
+    <form method="dialog" id="edit-form">
+      <h2 id="edit-title">Edit</h2>
+      <label for="edit-input" class="sr-only">Text</label>
+      <textarea id="edit-input" rows="3" maxlength="500"></textarea>
+      <div class="dialog-actions">
+        <button type="submit" value="cancel" class="btn" formnovalidate>Cancel</button>
+        <button type="submit" value="save" class="btn primary">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

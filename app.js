@@ -1,0 +1,957 @@
+// Productivity Dice UI. State lives in localStorage on this device only.
+import {
+  OUTCOMES,
+  STORAGE_KEY,
+  emptyState,
+  normalizeState,
+  rollD6,
+  makeRoll,
+  toggleOutcome,
+  addList,
+  renameList,
+  deleteList,
+  parseBulkItems,
+  addItems,
+  editItem,
+  deleteItem,
+  pickFromList,
+  pickFromAll,
+  lisbonParts,
+  newId,
+  romanToInt,
+  stepRank,
+  mergeNpEntries,
+  computeNpStats,
+  getUpDayHighlights,
+  inferQuestionChains,
+  exportMarkdown,
+  validateImport,
+  deleteLocalNpClose,
+  askDiceQuestion,
+  classifyImport,
+  validateNpSeedImport,
+  applyNpSeedImport,
+  applyBackupImport,
+  exportJsonPayload,
+  npImportMessage,
+  analyzeUpDayPatterns,
+  buildChartModel,
+} from "./logic.js";
+import { NP_SEED } from "./np-seed.js";
+
+const $ = (sel) => document.querySelector(sel);
+
+// ---------- State ----------
+let state = load();
+
+function load() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    return raw ? normalizeState(JSON.parse(raw)) : emptyState();
+  } catch {
+    return emptyState();
+  }
+}
+
+function save() {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    alert("Could not save on this device. Storage may be full or blocked.");
+  }
+}
+
+function tone(roll) {
+  if (roll <= 2) return "no";
+  if (roll >= 5) return "yes";
+  return "mid";
+}
+
+function vibrate(ms) {
+  try {
+    if (navigator.vibrate) navigator.vibrate(ms);
+  } catch {}
+}
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+// ---------- Tabs ----------
+const TITLES = { roll: "Roll", lists: "Lists", np: "NP & Insights" };
+
+function showTab(name) {
+  if (!TITLES[name]) name = "roll";
+  for (const s of document.querySelectorAll(".tab")) s.hidden = s.id !== "tab-" + name;
+  for (const b of document.querySelectorAll(".tabbtn")) {
+    const on = b.dataset.tab === name;
+    b.classList.toggle("active", on);
+    if (on) b.setAttribute("aria-current", "page");
+    else b.removeAttribute("aria-current");
+  }
+  $("#screen-title").textContent = TITLES[name];
+  if (location.hash !== "#" + name) history.replaceState(null, "", "#" + name);
+  window.scrollTo(0, 0);
+  if (name === "np") {
+    renderDataSummary();
+    renderNp();
+  }
+}
+
+for (const b of document.querySelectorAll(".tabbtn")) {
+  b.addEventListener("click", () => showTab(b.dataset.tab));
+}
+
+// ---------- Roll tab ----------
+const questionInput = $("#question");
+const clearBtn = $("#clear-question");
+const rollDie = $("#roll-die");
+let latestId = null;
+
+function syncClear() {
+  clearBtn.hidden = questionInput.value.length === 0;
+}
+questionInput.addEventListener("input", syncClear);
+clearBtn.addEventListener("click", () => {
+  questionInput.value = "";
+  syncClear();
+  questionInput.focus();
+});
+
+$("#roll-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  doRoll();
+});
+
+function doRoll() {
+  const q = questionInput.value.trim();
+  const hint = $("#roll-hint");
+  if (!q) {
+    hint.textContent = "Type a question first.";
+    questionInput.focus();
+    return;
+  }
+  hint.textContent = "";
+  const entry = makeRoll(q, rollD6());
+  state.rolls.unshift(entry);
+  latestId = entry.id;
+  save();
+  vibrate(20);
+
+  rollDie.classList.remove("rolling");
+  void rollDie.offsetWidth;
+  rollDie.textContent = String(entry.roll);
+  rollDie.classList.add("rolling");
+
+  renderResult(entry, true);
+  renderHistory();
+  questionInput.value = "";
+  syncClear();
+}
+
+function tagButtons(entry, compact) {
+  const wrap = el("div", "tags" + (compact ? " compact" : ""));
+  wrap.setAttribute("role", "group");
+  wrap.setAttribute("aria-label", "Outcome tag (optional)");
+  for (const o of OUTCOMES) {
+    const b = el("button", "tag", o);
+    b.type = "button";
+    b.dataset.outcome = o;
+    b.setAttribute("aria-pressed", String(entry.outcome === o));
+    b.addEventListener("click", () => {
+      const i = state.rolls.findIndex((r) => r.id === entry.id);
+      if (i < 0) return;
+      state.rolls[i] = toggleOutcome(state.rolls[i], o);
+      save();
+      renderHistory();
+      const latest = state.rolls.find((r) => r.id === latestId);
+      if (latest) renderResult(latest, false);
+      else $("#result").hidden = true;
+    });
+    wrap.appendChild(b);
+  }
+  return wrap;
+}
+
+function renderResult(entry, animate) {
+  const card = $("#result");
+  card.hidden = false;
+  card.className = "result " + tone(entry.roll) + (animate ? " pop" : "");
+  $("#result-num").textContent = String(entry.roll);
+  $("#result-num").className = "result-num " + tone(entry.roll);
+  $("#result-label").textContent = entry.label;
+  $("#result-question").textContent = entry.question;
+  $("#result-time").textContent = entry.lisbonDate + " " + entry.lisbonTime + " (Lisbon)";
+  const tags = $("#result-tags");
+  tags.replaceWith(tagButtons(entry, false));
+  $("#result").querySelector(".tags").id = "result-tags";
+}
+
+let pendingDelete = null;
+
+function renderHistory() {
+  const list = $("#history-list");
+  list.replaceChildren();
+  const rolls = state.rolls;
+  $("#history-empty").hidden = rolls.length > 0;
+  $("#roll-count").textContent = rolls.length ? rolls.length + (rolls.length === 1 ? " roll" : " rolls") : "";
+  for (const r of rolls.slice(0, 200)) {
+    const li = el("li", "hist-item " + tone(r.roll));
+    const row = el("div", "hist-row");
+    row.appendChild(el("div", "hist-num " + tone(r.roll), String(r.roll)));
+    const body = el("div", "hist-body");
+    body.appendChild(el("div", "hist-q", r.question || "(no question)"));
+    body.appendChild(el("div", "hist-meta", r.label + " | " + r.lisbonDate + " " + r.lisbonTime));
+    row.appendChild(body);
+    const del = el("button", "del-btn", pendingDelete === r.id ? "Delete?" : "\u00d7");
+    del.type = "button";
+    del.setAttribute("aria-label", pendingDelete === r.id ? "Confirm delete roll" : "Delete roll");
+    if (pendingDelete === r.id) del.classList.add("confirm");
+    del.addEventListener("click", () => {
+      if (pendingDelete === r.id) {
+        state.rolls = state.rolls.filter((x) => x.id !== r.id);
+        if (latestId === r.id) latestId = null;
+        pendingDelete = null;
+        save();
+        if (!latestId) $("#result").hidden = true;
+        renderHistory();
+      } else {
+        pendingDelete = r.id;
+        renderHistory();
+        setTimeout(() => {
+          if (pendingDelete === r.id) {
+            pendingDelete = null;
+            renderHistory();
+          }
+        }, 3000);
+      }
+    });
+    row.appendChild(del);
+    li.appendChild(row);
+    li.appendChild(tagButtons(r, true));
+    const acts = el("div", "hist-actions");
+    const reask = el("button", "btn", "Re-ask");
+    reask.type = "button";
+    reask.setAttribute("aria-label", "Re-ask: " + r.question);
+    reask.addEventListener("click", () => loadQuestion(r.question));
+    acts.appendChild(reask);
+    li.appendChild(acts);
+    list.appendChild(li);
+  }
+}
+
+// ---------- Edit dialog ----------
+const dialog = $("#edit-dialog");
+function askText(title, initial) {
+  return new Promise((resolve) => {
+    $("#edit-title").textContent = title;
+    const input = $("#edit-input");
+    input.value = initial;
+    const onClose = () => {
+      dialog.removeEventListener("close", onClose);
+      resolve(dialog.returnValue === "save" ? input.value : null);
+    };
+    dialog.addEventListener("close", onClose);
+    dialog.returnValue = "";
+    dialog.showModal();
+    input.focus();
+    input.select();
+  });
+}
+
+// ---------- Lists tab ----------
+let lastAllPick = null;
+let lastAllPickText = null;
+
+// Put a question in the Roll input and go to the Roll tab.
+function loadQuestion(text) {
+  showTab("roll");
+  questionInput.value = text;
+  syncClear();
+  $("#roll-hint").textContent = "";
+  window.scrollTo(0, 0);
+  questionInput.focus();
+}
+
+$("#pick-all-ask").addEventListener("click", () => {
+  if (lastAllPickText) loadQuestion(askDiceQuestion(lastAllPickText));
+});
+const lastListPick = {};
+
+function renderPick(container, itemEl, listEl, pick) {
+  container.hidden = !pick;
+  if (!pick) return;
+  itemEl.textContent = pick.text;
+  listEl.textContent = "from list: " + pick.listName;
+}
+
+$("#pick-all").addEventListener("click", () => pickAll());
+$("#pick-all-again").addEventListener("click", () => pickAll());
+
+function pickAll() {
+  const pick = pickFromAll(state.lists, lastAllPick);
+  const box = $("#pick-all-result");
+  if (!pick) {
+    box.hidden = false;
+    $("#pick-all-item").textContent = "No items yet.";
+    $("#pick-all-list").textContent = "Add a list and some items first.";
+    $("#pick-all-again").hidden = true;
+    $("#pick-all-ask").hidden = true;
+    lastAllPickText = null;
+    return;
+  }
+  $("#pick-all-again").hidden = false;
+  $("#pick-all-ask").hidden = false;
+  lastAllPick = pick.itemId;
+  lastAllPickText = pick.text;
+  renderPick(box, $("#pick-all-item"), $("#pick-all-list"), pick);
+  vibrate(15);
+}
+
+$("#new-list-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const input = $("#new-list-name");
+  if (!input.value.trim()) return;
+  state = addList(state, input.value);
+  input.value = "";
+  save();
+  renderLists();
+});
+
+function renderLists() {
+  const root = $("#lists");
+  root.replaceChildren();
+  $("#lists-empty").hidden = state.lists.length > 0;
+
+  for (const list of state.lists) {
+    const card = el("section", "card list-card");
+    card.dataset.listId = list.id;
+
+    const head = el("div", "list-head");
+    head.appendChild(el("h2", "list-name", list.name));
+    const ren = el("button", "btn small-btn", "Rename");
+    ren.type = "button";
+    ren.addEventListener("click", async () => {
+      const v = await askText("Rename list", list.name);
+      if (v != null && v.trim()) {
+        state = renameList(state, list.id, v);
+        save();
+        renderLists();
+      }
+    });
+    const delL = el("button", "btn small-btn danger", "Delete");
+    delL.type = "button";
+    delL.addEventListener("click", () => {
+      if (confirm('Delete list "' + list.name + '" and its ' + list.items.length + " item(s)?")) {
+        state = deleteList(state, list.id);
+        save();
+        renderLists();
+      }
+    });
+    head.append(ren, delL);
+    card.appendChild(head);
+
+    const actions = el("div", "list-actions");
+    const pickBtn = el("button", "btn primary", "Pick random");
+    pickBtn.type = "button";
+    pickBtn.disabled = list.items.length === 0;
+    const inline = el("div", "pick-inline");
+    inline.hidden = true;
+    const inlineItem = el("div", "pick-item");
+    inline.appendChild(inlineItem);
+    const inlineActs = el("div", "pick-actions");
+    const askBtn = el("button", "btn", "Ask dice");
+    askBtn.type = "button";
+    let inlinePickText = null;
+    askBtn.addEventListener("click", () => {
+      if (inlinePickText) loadQuestion(askDiceQuestion(inlinePickText));
+    });
+    inlineActs.appendChild(askBtn);
+    inline.appendChild(inlineActs);
+    pickBtn.addEventListener("click", () => {
+      const pick = pickFromList(state.lists, list.id, lastListPick[list.id] ?? null);
+      if (!pick) return;
+      lastListPick[list.id] = pick.itemId;
+      inline.hidden = false;
+      inlineItem.textContent = pick.text;
+      inlinePickText = pick.text;
+      vibrate(15);
+    });
+    actions.appendChild(pickBtn);
+    card.append(actions, inline);
+
+    const ul = el("ul", "items");
+    for (const it of list.items) {
+      const li = el("li", "item");
+      li.appendChild(el("span", "item-text", it.text));
+      const ed = el("button", "btn", "Edit");
+      ed.type = "button";
+      ed.setAttribute("aria-label", "Edit item " + it.text);
+      ed.addEventListener("click", async () => {
+        const v = await askText("Edit item", it.text);
+        if (v != null && v.trim()) {
+          state = editItem(state, list.id, it.id, v);
+          save();
+          renderLists();
+        }
+      });
+      const rm = el("button", "del-btn", "\u00d7");
+      rm.type = "button";
+      rm.setAttribute("aria-label", "Delete item " + it.text);
+      rm.addEventListener("click", () => {
+        state = deleteItem(state, list.id, it.id);
+        save();
+        renderLists();
+      });
+      li.append(ed, rm);
+      ul.appendChild(li);
+    }
+    card.appendChild(ul);
+    if (!list.items.length) card.appendChild(el("p", "list-empty", "No items in this list yet."));
+
+    const add = el("div", "add-item");
+    const ta = el("textarea");
+    ta.rows = 1;
+    ta.placeholder = "Add item, or paste several (one per line)";
+    ta.setAttribute("aria-label", "Add items to " + list.name);
+    const addBtn = el("button", "btn", "Add");
+    addBtn.type = "button";
+    addBtn.addEventListener("click", () => {
+      const texts = parseBulkItems(ta.value);
+      if (!texts.length) return;
+      state = addItems(state, list.id, texts);
+      save();
+      renderLists();
+      const again = document.querySelector('[data-list-id="' + CSS.escape(list.id) + '"] textarea');
+      if (again) again.focus();
+    });
+    add.append(ta, addBtn);
+    card.appendChild(add);
+    root.appendChild(card);
+  }
+}
+
+// ---------- Data: export / import ----------
+function download(filename, text, type) {
+  const blob = new Blob([text], { type });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+function stamp() {
+  const d = new Date();
+  return d.toISOString().slice(0, 10);
+}
+
+$("#export-json").addEventListener("click", () => {
+  const payload = exportJsonPayload(state);
+  download("productivity-dice-" + stamp() + ".json", JSON.stringify(payload, null, 2), "application/json");
+  $("#data-status").textContent = "JSON backup downloaded.";
+});
+
+$("#export-md").addEventListener("click", () => {
+  download("productivity-dice-" + stamp() + ".md", exportMarkdown(state), "text/markdown");
+  $("#data-status").textContent = "Markdown downloaded.";
+});
+
+async function copyText(text) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {}
+  // Fallback for browsers without the async clipboard API
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.setAttribute("readonly", "");
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch {}
+  ta.remove();
+  return ok;
+}
+
+$("#copy-md").addEventListener("click", async () => {
+  const btn = $("#copy-md");
+  const ok = await copyText(exportMarkdown(state));
+  if (ok) {
+    btn.textContent = "Copied";
+    $("#data-status").textContent = "Markdown copied to the clipboard.";
+    setTimeout(() => { btn.textContent = "Copy Markdown"; }, 1800);
+  } else {
+    $("#data-status").textContent = "Could not copy. Use Download .md instead.";
+  }
+});
+
+async function handleImportFile(file) {
+  const status = $("#data-status");
+  let parsed;
+  try {
+    parsed = JSON.parse(await file.text());
+  } catch {
+    status.textContent = "That file is not valid JSON. Nothing was changed.";
+    return;
+  }
+  const kind = classifyImport(parsed);
+
+  if (kind === "np-seed") {
+    const check = validateNpSeedImport(parsed);
+    if (!check.ok) {
+      status.textContent = check.error;
+      return;
+    }
+    const existing = (state.importedNp && state.importedNp.entries) || [];
+    if (existing.length && !confirm("Replace the " + existing.length + " imported NP entries on this device with the " + check.seed.entries.length + " entries in this file?\n\nRolls, lists and closes logged here are kept.")) {
+      status.textContent = "Import cancelled. Nothing was changed.";
+      return;
+    }
+    state = applyNpSeedImport(state, check.seed);
+    save();
+    renderDataSummary();
+    renderNp();
+    status.textContent = npImportMessage(check.seed);
+    return;
+  }
+
+  const check = validateImport(parsed);
+  if (!check.ok) {
+    status.textContent = check.error;
+    return;
+  }
+  const incoming = applyBackupImport(state, parsed);
+  const npCount = incoming.importedNp.entries.length;
+  const msg =
+    "Import " + check.counts.rolls + " roll(s), " + check.counts.lists + " list(s) and " + check.counts.npCloses + " NP close(s)" +
+    (parsed.importedNp != null ? ", plus " + npCount + " imported NP entries" : "") + "?\n\n" +
+    "OK replaces current data. Cancel keeps current data.";
+  if (!confirm(msg)) {
+    status.textContent = "Import cancelled. Nothing was changed.";
+    return;
+  }
+  state = incoming;
+  latestId = null;
+  $("#result").hidden = true;
+  save();
+  renderHistory();
+  renderLists();
+  if (state.rolls.length) {
+    latestId = state.rolls[0].id;
+    renderResult(state.rolls[0], false);
+  }
+  renderDataSummary();
+  renderNp();
+  status.textContent = "Import done.";
+}
+
+$("#import-file").addEventListener("change", async (e) => {
+  const file = e.target.files && e.target.files[0];
+  e.target.value = "";
+  if (!file) return;
+  await handleImportFile(file);
+});
+
+for (const b of document.querySelectorAll("[data-open-import]")) {
+  b.addEventListener("click", () => $("#import-file").click());
+}
+
+function renderDataSummary() {
+  const items = state.lists.reduce((n, l) => n + l.items.length, 0);
+  $("#data-summary").textContent =
+    state.rolls.length + " roll(s), " + state.lists.length + " list(s), " + items + " item(s), " + (state.npCloses || []).length + " NP close(s) logged here, " +
+    (((state.importedNp && state.importedNp.entries) || []).length) + " imported NP entries, stored on this device.";
+}
+
+
+// ---------- NP & Insights ----------
+let npFilter = "All";
+let pendingNpDelete = null;
+let npVerdictChoice = null;
+let npRankTouched = false;
+
+function importedNp() {
+  const imp = state.importedNp || {};
+  return {
+    entries: (imp.entries && imp.entries.length) ? imp.entries : (NP_SEED.entries || []),
+    gaps: (imp.gaps && imp.gaps.length) ? imp.gaps : ((imp.entries && imp.entries.length) ? [] : (NP_SEED.gaps || [])),
+  };
+}
+
+function npEntries() {
+  return mergeNpEntries(importedNp().entries, state.npCloses || []);
+}
+
+function vClass(v) {
+  return "v-" + String(v).toLowerCase();
+}
+
+function rankShift(e) {
+  if (!e.rankAfter) return e.verdict;
+  if (!e.rankBefore || e.rankBefore === e.rankAfter) return e.verdict + ", " + e.rankAfter;
+  return e.verdict + ", " + e.rankBefore + " to " + e.rankAfter;
+}
+
+function renderNpRank(entries, stats) {
+  const noHistory = !entries.length;
+  $("#np-rank").textContent = stats.currentRank || "-";
+  const last = stats.latest;
+  $("#np-latest").textContent = last ? "Latest: " + last.date + ", " + last.verdict : "No NP history loaded yet";
+  $("#np-starter").hidden = !noHistory;
+  const c = $("#np-counts");
+  c.replaceChildren();
+  c.appendChild(el("span", "chip", stats.totalDays + " days"));
+  for (const v of ["UP", "HOLD", "DOWN"]) c.appendChild(el("span", "chip " + v.toLowerCase(), stats.counts[v] + " " + v));
+}
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+function svgEl(tag, attrs, text) {
+  const e = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs || {})) e.setAttribute(k, v);
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function renderNpChart(entries) {
+  const model = buildChartModel(entries, importedNp().gaps);
+  const box = $("#np-chart");
+  box.replaceChildren();
+  if (!model.points.length) {
+    box.appendChild(el("p", "empty", "No NP history loaded yet."));
+    return;
+  }
+  const px = 7;
+  const left = 34;
+  const right = 16;
+  const top = 12;
+  const bottom = 34;
+  const rowH = 18;
+  const w = left + right + model.days * px;
+  const h = top + bottom + model.maxRank * rowH;
+  const x = (day) => left + day * px;
+  const y = (rank) => top + (model.maxRank - rank) * rowH + rowH / 2;
+  const svg = svgEl("svg", { width: w, height: h, viewBox: "0 0 " + w + " " + h, role: "img", "aria-label": "NP rank over time" });
+
+  // Rank grid lines and labels
+  for (let r = 1; r <= model.maxRank; r++) {
+    svg.appendChild(svgEl("line", { x1: left - 4, x2: w - right, y1: y(r), y2: y(r), stroke: "#2d323d", "stroke-width": 1 }));
+    svg.appendChild(svgEl("text", { x: left - 8, y: y(r) + 4, "text-anchor": "end" }, intToRomanSafe(r)));
+  }
+
+  // Month ticks
+  let d = model.start;
+  while (d <= model.end) {
+    if (d.endsWith("-01") || d === model.start) {
+      const day = Math.round((Date.parse(d) - Date.parse(model.start)) / 86400000);
+      const label = new Date(d + "T12:00:00Z").toLocaleDateString("en-GB", { day: d === model.start ? "numeric" : undefined, month: "short", timeZone: "UTC" });
+      svg.appendChild(svgEl("text", { x: x(day), y: h - 12, "text-anchor": d === model.start ? "start" : "middle" }, label));
+    }
+    d = new Date(Date.parse(d + "T00:00:00Z") + 86400000).toISOString().slice(0, 10);
+  }
+  svg.appendChild(svgEl("text", { x: x(model.days), y: h - 12, "text-anchor": "end" }, model.end.slice(5)));
+
+  // Gaps: dashed band
+  for (const g of model.gaps) {
+    const x1 = x(g.fromDay) - px / 2;
+    const x2 = x(g.toDay) + px / 2;
+    svg.appendChild(svgEl("rect", { x: x1, y: top, width: Math.max(2, x2 - x1), height: h - top - bottom, fill: "none", stroke: "#a3abba", "stroke-dasharray": "4 4", rx: 4 }));
+    svg.appendChild(svgEl("text", { x: (x1 + x2) / 2, y: top + 12, "text-anchor": "middle" }, "not logged"));
+  }
+
+  // Connecting line, broken across gaps
+  const colors = { UP: "#4ade80", HOLD: "#fbbf24", DOWN: "#fb7185" };
+  for (let i = 1; i < model.points.length; i++) {
+    const a = model.points[i - 1];
+    const b = model.points[i];
+    const broken = b.day - a.day > 1;
+    svg.appendChild(svgEl("line", { x1: x(a.day), y1: y(a.rank), x2: x(b.day), y2: y(b.rank), stroke: broken ? "#a3abba" : "#5b6475", "stroke-width": broken ? 1.5 : 2, "stroke-dasharray": broken ? "4 4" : "" }));
+  }
+
+  // Points with larger invisible tap targets
+  for (const p of model.points) {
+    const g = svgEl("g", { tabindex: 0, role: "button", "aria-label": p.date + " " + p.verdict + " " + p.rankLabel });
+    g.appendChild(svgEl("circle", { cx: x(p.day), cy: y(p.rank), r: 5, fill: colors[p.verdict] || "#5aa9ff", stroke: p.source === "local" ? "#f2f4f8" : "none", "stroke-width": 1.5 }));
+    g.appendChild(svgEl("circle", { cx: x(p.day), cy: y(p.rank), r: 12, fill: "transparent" }));
+    const entry = entries.find((e) => e.date === p.date);
+    const show = () => {
+      $("#np-chart-detail").textContent = p.date + ": " + rankShift(entry) + (entry.summary ? ". " + entry.summary : "");
+    };
+    g.addEventListener("click", show);
+    g.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") show(); });
+    svg.appendChild(g);
+  }
+  box.appendChild(svg);
+  // Start scrolled to the latest days
+  box.scrollLeft = box.scrollWidth;
+}
+
+function intToRomanSafe(n) {
+  const table = [[10, "X"], [9, "IX"], [5, "V"], [4, "IV"], [1, "I"]];
+  let out = "";
+  for (const [v, r] of table) while (n >= v) { out += r; n -= v; }
+  return out;
+}
+
+function renderStretches(stats) {
+  const ul = $("#np-stretches");
+  ul.replaceChildren();
+  const rows = [
+    ["Best UP streak", stats.bestUpStreak],
+    ["Best non-DOWN streak", stats.bestNonDownStreak],
+  ];
+  for (const [k, s] of rows) {
+    const li = el("li");
+    li.appendChild(el("span", "k", k));
+    li.appendChild(el("span", "v", s.length ? s.length + (s.length === 1 ? " day" : " days") + " (" + s.start + " to " + s.end + ")" : "none"));
+    ul.appendChild(li);
+  }
+  const li = el("li");
+  li.appendChild(el("span", "k", "Peak rank"));
+  const dates = stats.highestRankDates;
+  li.appendChild(el("span", "v", stats.highestRank ? stats.highestRank + " (first reached " + dates[0] + (dates.length > 1 ? ", " + dates.length + " days at peak" : "") + ")" : "none"));
+  ul.appendChild(li);
+}
+
+function renderUpDays(entries) {
+  const box = $("#np-up-days");
+  box.replaceChildren();
+  const ups = getUpDayHighlights(entries);
+  if (!ups.length) {
+    box.appendChild(el("p", "empty", "No UP days in the log yet."));
+    return;
+  }
+  for (const e of ups) {
+    const det = el("details", "up-day");
+    const sum = el("summary");
+    sum.appendChild(el("span", "np-date", e.date));
+    sum.appendChild(el("span", "v-up", rankShift(e)));
+    det.appendChild(sum);
+    const body = el("div", "body");
+    body.appendChild(el("div", "", e.summary || "No summary recorded in the log."));
+    if (e.lever) body.appendChild(el("div", "lever muted", "Lever set for the next day: " + e.lever));
+    if (e.note) body.appendChild(el("div", "muted small", e.note));
+    det.appendChild(body);
+    box.appendChild(det);
+  }
+}
+
+function renderChains() {
+  const box = $("#np-chains");
+  box.replaceChildren();
+  const chains = inferQuestionChains(state.rolls, 15).reverse();
+  if (!chains.length) {
+    box.appendChild(el("p", "empty", "No rolls yet. Once you roll on the Roll tab, chains of related questions will appear here."));
+    return;
+  }
+  for (const c of chains.slice(0, 30)) {
+    const div = el("div", "chain");
+    const time = c.startLisbonTime === c.endLisbonTime ? c.startLisbonTime : c.startLisbonTime + " to " + c.endLisbonTime;
+    div.appendChild(el("div", "small muted", c.lisbonDate + " " + time + " | " + c.rollCount + (c.rollCount === 1 ? " roll" : " rolls")));
+    const ol = el("ol");
+    for (const r of c.rolls) {
+      const li = el("li");
+      li.appendChild(el("span", "roll-tag " + tone(r.roll), r.roll + " "));
+      li.appendChild(document.createTextNode(r.question + " (" + r.label + ")" + (r.outcome ? ", " + r.outcome : "")));
+      ol.appendChild(li);
+    }
+    div.appendChild(ol);
+    box.appendChild(div);
+  }
+}
+
+function pct(x) {
+  return x == null ? "n/a" : Math.round(x * 100) + "%";
+}
+
+function renderPatterns(entries) {
+  const box = $("#np-patterns");
+  box.replaceChildren();
+  const a = analyzeUpDayPatterns(state.rolls, entries, 15);
+  if (!a.hasData) {
+    box.appendChild(el("p", "", "Not enough data yet."));
+    box.appendChild(el("p", "muted small", "When rolls from the Roll tab fall on days you close as UP, this card will show which questions tended to start those days, which two-step question orders repeated, and how often you marked rolls as followed. It reflects your own logged choices, as a prompt for reflection."));
+    if (a.totalRolls) box.appendChild(el("p", "muted small", a.totalRolls + " roll(s) logged so far, none yet on a day closed as UP."));
+    return;
+  }
+  box.appendChild(el("p", "small muted", a.upDayRolls + " roll(s) in " + a.upDayChains + " chain(s) on UP days."));
+  const ul = el("ul", "kv");
+  const add = (k, v) => { const li = el("li"); li.appendChild(el("span", "k", k)); li.appendChild(el("span", "v", v)); ul.appendChild(li); };
+  add("Followed on UP days", pct(a.upDayFollow.followedOfTagged) + " of tagged (" + a.upDayFollow.followed + "/" + a.upDayFollow.tagged + ")");
+  add("Followed overall", pct(a.overallFollow.followedOfTagged) + " of tagged (" + a.overallFollow.followed + "/" + a.overallFollow.tagged + ")");
+  box.appendChild(ul);
+  const list = (title, items) => {
+    box.appendChild(el("h3", "small", title));
+    if (!items.length) { box.appendChild(el("p", "muted small", "None yet.")); return; }
+    const ol = el("ol");
+    for (const it of items) ol.appendChild(el("li", "", it.text + " (" + it.count + ")"));
+    box.appendChild(ol);
+  };
+  list("Common first questions in UP-day chains", a.starters);
+  list("Common two-step question orders on UP days", a.sequences);
+}
+
+function renderNpHistory(entries) {
+  const ul = $("#np-history");
+  ul.replaceChildren();
+  const gaps = importedNp().gaps;
+  const desc = [...entries].sort((a, b) => b.date.localeCompare(a.date));
+  for (const e of desc) {
+    // Show a gap marker just above the first logged day after the gap (list is newest first).
+    for (const g of gaps) {
+      if (npFilter === "All" && e.date > g.to && !desc.some((o) => o.date > g.to && o.date < e.date)) {
+        ul.appendChild(el("li", "gap-item", "Not logged: " + g.from + " to " + g.to + ". " + g.reason));
+      }
+    }
+    if (npFilter !== "All" && e.verdict !== npFilter) continue;
+    const li = el("li", "np-item");
+    const det = el("details");
+    const sum = el("summary");
+    sum.appendChild(el("span", "np-date", e.date));
+    sum.appendChild(el("span", vClass(e.verdict), rankShift(e)));
+    if (e.source === "local") {
+      sum.appendChild(el("span", "local-badge", "logged here"));
+      const armed = pendingNpDelete === e.id;
+      const del = el("button", "btn small-btn danger", armed ? "Tap again to delete" : "Delete");
+      del.type = "button";
+      del.setAttribute("aria-label", (armed ? "Confirm delete" : "Delete") + " NP close logged here for " + e.date);
+      del.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (pendingNpDelete === e.id) {
+          pendingNpDelete = null;
+          state = deleteLocalNpClose(state, e.id);
+          save();
+          renderNp();
+        } else {
+          pendingNpDelete = e.id;
+          renderNp();
+          setTimeout(() => {
+            if (pendingNpDelete === e.id) {
+              pendingNpDelete = null;
+              renderNp();
+            }
+          }, 3000);
+        }
+      });
+      sum.appendChild(del);
+    }
+    if (e.summary) sum.appendChild(el("span", "np-snip", e.summary));
+    det.appendChild(sum);
+    const body = el("div", "body");
+    body.appendChild(el("div", "", e.summary || "No summary recorded in the log."));
+    if (e.lever) body.appendChild(el("div", "muted", "Lever set for the next day: " + e.lever));
+    if (e.note) body.appendChild(el("div", "muted small", e.note));
+    det.appendChild(body);
+    li.appendChild(det);
+    ul.appendChild(li);
+  }
+}
+
+for (const b of document.querySelectorAll(".pill")) {
+  b.addEventListener("click", () => {
+    npFilter = b.dataset.filter;
+    for (const p of document.querySelectorAll(".pill")) {
+      const on = p === b;
+      p.classList.toggle("active", on);
+      p.setAttribute("aria-pressed", String(on));
+    }
+    renderNpHistory(npEntries());
+  });
+}
+
+// Log NP close form
+function todayLisbon() {
+  return lisbonParts(new Date()).lisbonDate;
+}
+
+function rankBeforeFor(date) {
+  const entries = npEntries().filter((e) => e.date < date && e.rankAfter);
+  return entries.length ? entries[entries.length - 1].rankAfter : null;
+}
+
+function updateRankHint() {
+  const date = $("#np-date").value;
+  const before = date ? rankBeforeFor(date) : null;
+  const auto = before && npVerdictChoice ? stepRank(before, npVerdictChoice) : null;
+  if (!$("#np-rank-after").value || !npRankTouched) $("#np-rank-after").value = auto || "";
+  $("#np-rank-hint").textContent = before
+    ? "Previous rank " + before + ". UP adds 1, HOLD keeps it, DOWN subtracts 1 (never below I). You can edit the rank."
+    : "No earlier rank found. Enter the rank after this close.";
+}
+
+for (const b of document.querySelectorAll(".vbtn")) {
+  b.addEventListener("click", () => {
+    npVerdictChoice = b.dataset.verdict;
+    for (const o of document.querySelectorAll(".vbtn")) o.setAttribute("aria-pressed", String(o === b));
+    npRankTouched = false;
+    updateRankHint();
+  });
+}
+$("#np-date").addEventListener("change", () => { npRankTouched = false; updateRankHint(); });
+$("#np-rank-after").addEventListener("input", () => { npRankTouched = true; });
+$("#log-close").addEventListener("toggle", () => {
+  if ($("#log-close").open && !$("#np-date").value) $("#np-date").value = todayLisbon();
+  updateRankHint();
+});
+
+$("#np-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const status = $("#np-form-status");
+  const date = $("#np-date").value;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) { status.textContent = "Pick a date."; return; }
+  if (!npVerdictChoice) { status.textContent = "Choose UP, HOLD or DOWN."; return; }
+  const rank = $("#np-rank-after").value.trim().toUpperCase();
+  if (!romanToInt(rank)) { status.textContent = "Rank must be a Roman numeral, for example XII."; return; }
+  const existing = npEntries().find((x) => x.date === date);
+  if (existing && !confirm(date + " already has a close (" + existing.verdict + ", " + existing.rankAfter + ", " + (existing.source === "local" ? "logged here" : "from the log") + "). Replace it with this one?")) return;
+  state.npCloses = (state.npCloses || []).filter((c) => c.date !== date);
+  state.npCloses.push({ id: newId(), date, verdict: npVerdictChoice, rankAfter: rank, note: $("#np-note").value.trim() });
+  save();
+  status.textContent = "Saved " + date + ": " + npVerdictChoice + ", " + rank + ".";
+  $("#np-note").value = "";
+  npVerdictChoice = null;
+  npRankTouched = false;
+  for (const o of document.querySelectorAll(".vbtn")) o.setAttribute("aria-pressed", "false");
+  renderNp();
+});
+
+function renderNp() {
+  if (!state.npCloses) state.npCloses = [];
+  const entries = npEntries();
+  const stats = computeNpStats(entries);
+  renderNpRank(entries, stats);
+  renderNpChart(entries);
+  renderStretches(stats);
+  renderUpDays(entries);
+  renderChains();
+  renderPatterns(entries);
+  renderNpHistory(entries);
+}
+
+// ---------- Init ----------
+showTab((location.hash || "#roll").slice(1));
+renderHistory();
+renderNp();
+renderLists();
+syncClear();
+if (state.rolls.length) {
+  latestId = state.rolls[0].id;
+  renderResult(state.rolls[0], false);
+}
+
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("./sw.js").catch(() => {});
+  });
+}

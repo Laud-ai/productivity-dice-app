@@ -1,0 +1,679 @@
+// Pure logic for Productivity Dice. No DOM access, so it runs in node tests too.
+
+export const SCALE = Object.freeze({
+  1: "absolutely not",
+  2: "no",
+  3: "no but close",
+  4: "yes but barely",
+  5: "yes",
+  6: "absolutely",
+});
+
+export const OUTCOMES = Object.freeze(["followed", "rerolled", "negotiated"]);
+
+export const STORAGE_KEY = "productivity-dice:v1";
+export const SCHEMA_VERSION = 1;
+
+export function labelFor(roll) {
+  if (!Number.isInteger(roll)) throw new Error("Roll must be an integer from 1 to 6");
+  const label = SCALE[roll];
+  if (!label) throw new Error("Roll must be an integer from 1 to 6");
+  return label;
+}
+
+// Unbiased d6 using rejection sampling on 32-bit random values.
+export function rollD6(cryptoObj = globalThis.crypto) {
+  const limit = Math.floor(0x100000000 / 6) * 6; // largest multiple of 6 below 2^32
+  const buf = new Uint32Array(1);
+  for (;;) {
+    cryptoObj.getRandomValues(buf);
+    if (buf[0] < limit) return (buf[0] % 6) + 1;
+  }
+}
+
+// Uniform integer in [0, n) with rejection sampling.
+export function randomIndex(n, cryptoObj = globalThis.crypto) {
+  if (!Number.isInteger(n) || n <= 0) throw new Error("n must be a positive integer");
+  const limit = Math.floor(0x100000000 / n) * n;
+  const buf = new Uint32Array(1);
+  for (;;) {
+    cryptoObj.getRandomValues(buf);
+    if (buf[0] < limit) return buf[0] % n;
+  }
+}
+
+const dateFmt = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "Europe/Lisbon",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+
+const timeFmt = new Intl.DateTimeFormat("en-GB", {
+  timeZone: "Europe/Lisbon",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hourCycle: "h23",
+});
+
+// Returns { lisbonDate: "YYYY-MM-DD", lisbonTime: "HH:MM:SS" } in Europe/Lisbon.
+export function lisbonParts(date = new Date()) {
+  const d = date instanceof Date ? date : new Date(date);
+  return { lisbonDate: dateFmt.format(d), lisbonTime: timeFmt.format(d) };
+}
+
+export function newId(cryptoObj = globalThis.crypto) {
+  if (cryptoObj && typeof cryptoObj.randomUUID === "function") return cryptoObj.randomUUID();
+  return Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
+}
+
+export function makeRoll(question, roll, now = new Date(), id = newId()) {
+  const q = String(question ?? "").trim();
+  const { lisbonDate, lisbonTime } = lisbonParts(now);
+  return {
+    id,
+    question: q,
+    roll,
+    label: labelFor(roll),
+    timestampIso: now.toISOString(),
+    lisbonTime,
+    lisbonDate,
+    outcome: null,
+  };
+}
+
+// Toggle an outcome tag. Tapping the active tag clears it. Unknown tags are rejected.
+export function toggleOutcome(entry, outcome) {
+  if (!OUTCOMES.includes(outcome)) throw new Error("Unknown outcome: " + outcome);
+  return { ...entry, outcome: entry.outcome === outcome ? null : outcome };
+}
+
+export function emptyImportedNp() {
+  return { sourceDate: null, currentRank: null, entries: [], gaps: [] };
+}
+
+export function emptyState() {
+  return { schemaVersion: SCHEMA_VERSION, rolls: [], lists: [], npCloses: [], importedNp: emptyImportedNp() };
+}
+
+// ---- Lists ----
+
+export function addList(state, name, id = newId()) {
+  const n = String(name ?? "").trim();
+  if (!n) return state;
+  return { ...state, lists: [...state.lists, { id, name: n, items: [] }] };
+}
+
+export function renameList(state, listId, name) {
+  const n = String(name ?? "").trim();
+  if (!n) return state;
+  return { ...state, lists: state.lists.map((l) => (l.id === listId ? { ...l, name: n } : l)) };
+}
+
+export function deleteList(state, listId) {
+  return { ...state, lists: state.lists.filter((l) => l.id !== listId) };
+}
+
+// Split bulk text into items, one per line, trimmed, dropping blanks.
+export function parseBulkItems(text) {
+  return String(text ?? "")
+    .split(/\r?\n/)
+    .map((s) => s.replace(/^\s*[-*]\s+/, "").trim())
+    .filter(Boolean);
+}
+
+export function addItems(state, listId, texts, idFn = newId) {
+  const clean = (Array.isArray(texts) ? texts : [texts]).map((t) => String(t ?? "").trim()).filter(Boolean);
+  if (!clean.length) return state;
+  return {
+    ...state,
+    lists: state.lists.map((l) =>
+      l.id === listId ? { ...l, items: [...l.items, ...clean.map((text) => ({ id: idFn(), text }))] } : l
+    ),
+  };
+}
+
+export function editItem(state, listId, itemId, text) {
+  const t = String(text ?? "").trim();
+  if (!t) return state;
+  return {
+    ...state,
+    lists: state.lists.map((l) =>
+      l.id === listId ? { ...l, items: l.items.map((it) => (it.id === itemId ? { ...it, text: t } : it)) } : l
+    ),
+  };
+}
+
+export function deleteItem(state, listId, itemId) {
+  return {
+    ...state,
+    lists: state.lists.map((l) => (l.id === listId ? { ...l, items: l.items.filter((it) => it.id !== itemId) } : l)),
+  };
+}
+
+// All items across all lists, each tagged with its list.
+export function allItems(lists) {
+  const out = [];
+  for (const l of lists) for (const it of l.items) out.push({ listId: l.id, listName: l.name, itemId: it.id, text: it.text });
+  return out;
+}
+
+// Pick one entry uniformly. Avoids repeating previousItemId back to back when more than one candidate exists.
+// Returns the chosen entry or null if there are no candidates.
+export function pickRandom(candidates, previousItemId = null, cryptoObj = globalThis.crypto) {
+  if (!candidates.length) return null;
+  let pool = candidates;
+  if (previousItemId != null && candidates.length > 1) {
+    const filtered = candidates.filter((c) => c.itemId !== previousItemId);
+    if (filtered.length) pool = filtered;
+  }
+  return pool[randomIndex(pool.length, cryptoObj)];
+}
+
+export function pickFromList(lists, listId, previousItemId = null, cryptoObj = globalThis.crypto) {
+  const list = lists.find((l) => l.id === listId);
+  if (!list) return null;
+  return pickRandom(
+    list.items.map((it) => ({ listId: list.id, listName: list.name, itemId: it.id, text: it.text })),
+    previousItemId,
+    cryptoObj
+  );
+}
+
+export function pickFromAll(lists, previousItemId = null, cryptoObj = globalThis.crypto) {
+  return pickRandom(allItems(lists), previousItemId, cryptoObj);
+}
+
+// ---- Persistence helpers ----
+
+export function normalizeState(raw) {
+  const s = emptyState();
+  if (!raw || typeof raw !== "object") return s;
+  if (Array.isArray(raw.rolls)) {
+    s.rolls = raw.rolls
+      .filter((r) => r && Number.isInteger(r.roll) && r.roll >= 1 && r.roll <= 6)
+      .map((r) => {
+        const d = r.timestampIso ? new Date(r.timestampIso) : null;
+        const parts = d && !isNaN(d) ? lisbonParts(d) : { lisbonDate: r.lisbonDate || "", lisbonTime: r.lisbonTime || "" };
+        return {
+          id: String(r.id ?? newId()),
+          question: String(r.question ?? ""),
+          roll: r.roll,
+          label: labelFor(r.roll),
+          timestampIso: r.timestampIso ?? null,
+          lisbonDate: parts.lisbonDate,
+          lisbonTime: parts.lisbonTime,
+          outcome: OUTCOMES.includes(r.outcome) ? r.outcome : null,
+        };
+      });
+  }
+  if (Array.isArray(raw.lists)) {
+    s.lists = raw.lists
+      .filter((l) => l && typeof l === "object")
+      .map((l) => ({
+        id: String(l.id ?? newId()),
+        name: String(l.name ?? "Untitled list"),
+        items: Array.isArray(l.items)
+          ? l.items
+              .map((it) => (typeof it === "string" ? { id: newId(), text: it } : it))
+              .filter((it) => it && String(it.text ?? "").trim())
+              .map((it) => ({ id: String(it.id ?? newId()), text: String(it.text).trim() }))
+          : [],
+      }));
+  }
+  s.npCloses = normalizeNpCloses(raw.npCloses);
+  s.importedNp = normalizeImportedNp(raw.importedNp);
+  return s;
+}
+
+// ---- Noble Phantasm (NP) logic ----
+
+export const VERDICTS = Object.freeze(["UP", "HOLD", "DOWN"]);
+
+const ROMAN_VALUES = { I: 1, V: 5, X: 10, L: 50, C: 100, D: 500, M: 1000 };
+
+export function romanToInt(s) {
+  if (typeof s !== "string" || !/^[IVXLCDM]+$/.test(s)) return null;
+  let n = 0;
+  for (let i = 0; i < s.length; i++) {
+    const v = ROMAN_VALUES[s[i]];
+    const next = ROMAN_VALUES[s[i + 1]] || 0;
+    n += v < next ? -v : v;
+  }
+  return n;
+}
+
+export function intToRoman(n) {
+  if (!Number.isInteger(n) || n < 1) return null;
+  const table = [[1000, "M"], [900, "CM"], [500, "D"], [400, "CD"], [100, "C"], [90, "XC"], [50, "L"], [40, "XL"], [10, "X"], [9, "IX"], [5, "V"], [4, "IV"], [1, "I"]];
+  let out = "";
+  for (const [v, r] of table) while (n >= v) { out += r; n -= v; }
+  return out;
+}
+
+// UP +1, HOLD +0, DOWN -1, never below I.
+export function stepRank(rankBefore, verdict) {
+  const n = romanToInt(rankBefore);
+  if (n == null || !VERDICTS.includes(verdict)) return null;
+  const next = verdict === "UP" ? n + 1 : verdict === "DOWN" ? Math.max(1, n - 1) : n;
+  return intToRoman(next);
+}
+
+const DAY_MS = 86400000;
+export function daysBetween(a, b) {
+  return Math.round((Date.parse(b + "T00:00:00Z") - Date.parse(a + "T00:00:00Z")) / DAY_MS);
+}
+export function addDays(date, n) {
+  return new Date(Date.parse(date + "T00:00:00Z") + n * DAY_MS).toISOString().slice(0, 10);
+}
+
+// Clean NP closes logged on the phone: [{ id, date, verdict, rankAfter, note }]
+export function normalizeNpCloses(arr) {
+  if (!Array.isArray(arr)) return [];
+  return arr
+    .filter((c) => c && /^\d{4}-\d{2}-\d{2}$/.test(c.date) && VERDICTS.includes(c.verdict))
+    .map((c) => ({
+      id: String(c.id ?? newId()),
+      date: c.date,
+      verdict: c.verdict,
+      rankAfter: romanToInt(c.rankAfter) ? c.rankAfter : null,
+      note: String(c.note ?? "").trim(),
+    }));
+}
+
+// Merge seed entries with local closes. A local close on a seed date replaces that seed entry.
+// Local closes get rankBefore from the previous entry, and rankAfter by stepping unless set by hand.
+export function mergeNpEntries(seedEntries, localCloses) {
+  const byDate = new Map();
+  for (const e of seedEntries || []) byDate.set(e.date, { ...e, source: "log" });
+  for (const c of normalizeNpCloses(localCloses)) {
+    byDate.set(c.date, {
+      date: c.date,
+      verdict: c.verdict,
+      rankBefore: null,
+      rankAfter: c.rankAfter,
+      summary: c.note,
+      lever: "",
+      note: "",
+      source: "local",
+      id: c.id,
+      manualRank: !!c.rankAfter,
+    });
+  }
+  const sorted = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
+  let prev = null;
+  for (const e of sorted) {
+    if (e.source === "local") {
+      const contiguous = prev && daysBetween(prev.date, e.date) === 1;
+      e.rankBefore = contiguous ? prev.rankAfter : prev ? prev.rankAfter : null;
+      if (!e.manualRank) e.rankAfter = e.rankBefore ? stepRank(e.rankBefore, e.verdict) : null;
+    }
+    if (e.rankAfter) prev = e;
+  }
+  return sorted;
+}
+
+function bestStreak(entries, keep) {
+  let best = { length: 0, start: null, end: null };
+  let cur = { length: 0, start: null, end: null };
+  let prevDate = null;
+  for (const e of entries) {
+    const consecutive = prevDate !== null && daysBetween(prevDate, e.date) === 1;
+    if (keep(e)) {
+      if (cur.length && consecutive) cur = { length: cur.length + 1, start: cur.start, end: e.date };
+      else cur = { length: 1, start: e.date, end: e.date };
+      if (cur.length > best.length) best = { ...cur };
+    } else {
+      cur = { length: 0, start: null, end: null };
+    }
+    prevDate = e.date;
+  }
+  return best;
+}
+
+export function computeNpStats(entries) {
+  const sorted = [...entries].sort((a, b) => a.date.localeCompare(b.date));
+  const counts = { UP: 0, HOLD: 0, DOWN: 0 };
+  for (const e of sorted) if (counts[e.verdict] != null) counts[e.verdict]++;
+  let highest = { rank: null, value: 0, dates: [] };
+  for (const e of sorted) {
+    const v = romanToInt(e.rankAfter);
+    if (v == null) continue;
+    if (v > highest.value) highest = { rank: e.rankAfter, value: v, dates: [e.date] };
+    else if (v === highest.value && !highest.dates.includes(e.date)) highest.dates.push(e.date);
+  }
+  const last = sorted.length ? sorted[sorted.length - 1] : null;
+  let current = null;
+  for (let i = sorted.length - 1; i >= 0; i--) if (sorted[i].rankAfter) { current = sorted[i].rankAfter; break; }
+  return {
+    currentRank: current,
+    totalDays: sorted.length,
+    counts,
+    highestRank: highest.rank,
+    highestRankDates: highest.dates,
+    bestUpStreak: bestStreak(sorted, (e) => e.verdict === "UP"),
+    bestNonDownStreak: bestStreak(sorted, (e) => e.verdict !== "DOWN"),
+    latest: last,
+  };
+}
+
+export function getUpDayHighlights(entries) {
+  return entries
+    .filter((e) => e.verdict === "UP")
+    .sort((a, b) => b.date.localeCompare(a.date));
+}
+
+// Group rolls into chains: consecutive rolls (by time) within maxGapMinutes belong together.
+export function inferQuestionChains(rolls, maxGapMinutes = 15) {
+  const sorted = rolls
+    .filter((r) => r && r.timestampIso && !isNaN(Date.parse(r.timestampIso)))
+    .sort((a, b) => Date.parse(a.timestampIso) - Date.parse(b.timestampIso));
+  const chains = [];
+  let cur = null;
+  for (const r of sorted) {
+    const t = Date.parse(r.timestampIso);
+    if (cur && t - cur._lastT <= maxGapMinutes * 60000) {
+      cur.rolls.push(r);
+    } else {
+      cur = { rolls: [r], _lastT: 0 };
+      chains.push(cur);
+    }
+    cur._lastT = t;
+  }
+  return chains.map((c, i) => {
+    const first = c.rolls[0];
+    const last = c.rolls[c.rolls.length - 1];
+    const outcomes = { followed: 0, rerolled: 0, negotiated: 0, untagged: 0 };
+    for (const r of c.rolls) outcomes[r.outcome && outcomes[r.outcome] != null ? r.outcome : "untagged"]++;
+    return {
+      index: i + 1,
+      lisbonDate: first.lisbonDate,
+      startLisbonTime: first.lisbonTime,
+      endLisbonTime: last.lisbonTime,
+      endLisbonDate: last.lisbonDate,
+      rollCount: c.rolls.length,
+      outcomes,
+      rolls: c.rolls,
+    };
+  });
+}
+
+export function normalizeQuestion(q) {
+  return String(q ?? "")
+    .toLowerCase()
+    .replace(/[?!.,;:]+$/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function topCounts(map, limit) {
+  return [...map.entries()]
+    .map(([text, count]) => ({ text, count }))
+    .sort((a, b) => b.count - a.count || a.text.localeCompare(b.text))
+    .slice(0, limit);
+}
+
+function rate(rolls) {
+  const tagged = rolls.filter((r) => r.outcome);
+  const followed = rolls.filter((r) => r.outcome === "followed").length;
+  return {
+    rolls: rolls.length,
+    tagged: tagged.length,
+    followed,
+    followedOfTagged: tagged.length ? followed / tagged.length : null,
+    followedOfAll: rolls.length ? followed / rolls.length : null,
+  };
+}
+
+// Reflection on question order: rolls on days whose NP close is UP, compared with all rolls.
+export function analyzeUpDayPatterns(rolls, npEntries, maxGapMinutes = 15) {
+  const upDates = new Set(npEntries.filter((e) => e.verdict === "UP").map((e) => e.date));
+  const chains = inferQuestionChains(rolls, maxGapMinutes);
+  const upChains = chains.filter((c) => upDates.has(c.lisbonDate));
+  const upRolls = rolls.filter((r) => upDates.has(r.lisbonDate));
+  if (!upRolls.length) {
+    return { hasData: false, upDayRolls: 0, upDayChains: 0, totalRolls: rolls.length, starters: [], sequences: [], upDayFollow: null, overallFollow: rate(rolls) };
+  }
+  const starters = new Map();
+  const sequences = new Map();
+  for (const c of upChains) {
+    const qs = c.rolls.map((r) => normalizeQuestion(r.question)).filter(Boolean);
+    if (qs.length) starters.set(qs[0], (starters.get(qs[0]) || 0) + 1);
+    for (let i = 0; i + 1 < qs.length; i++) {
+      const key = qs[i] + " -> " + qs[i + 1];
+      sequences.set(key, (sequences.get(key) || 0) + 1);
+    }
+  }
+  return {
+    hasData: true,
+    upDayRolls: upRolls.length,
+    upDayChains: upChains.length,
+    totalRolls: rolls.length,
+    starters: topCounts(starters, 5),
+    sequences: topCounts(sequences, 5),
+    upDayFollow: rate(upRolls),
+    overallFollow: rate(rolls),
+  };
+}
+
+// Chart model: one point per logged day, x = days since first logged day, gaps listed separately.
+export function buildChartModel(entries, gaps = []) {
+  const sorted = [...entries].sort((a, b) => a.date.localeCompare(b.date));
+  if (!sorted.length) return { points: [], gaps: [], maxRank: 1, days: 0, start: null, end: null };
+  const start = sorted[0].date;
+  const end = sorted[sorted.length - 1].date;
+  let maxRank = 1;
+  const points = sorted.map((e) => {
+    const v = romanToInt(e.rankAfter) || 1;
+    if (v > maxRank) maxRank = v;
+    return { date: e.date, day: daysBetween(start, e.date), rank: v, rankLabel: e.rankAfter, verdict: e.verdict, source: e.source || "log" };
+  });
+  return { points, gaps: gaps.map((g) => ({ ...g, fromDay: daysBetween(start, g.from), toDay: daysBetween(start, g.to) })), maxRank, days: daysBetween(start, end), start, end };
+}
+
+// ---- M3: Markdown export, import validation, local NP close deletion ----
+
+function cleanMd(text) {
+  return String(text ?? "")
+    .replace(/\u2014/g, ", ")
+    .replace(/\u2013/g, "-")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+// Full Markdown export: dice rolls grouped by inferred chains, topic lists, phone-logged NP closes.
+export function exportMarkdown(state, maxGapMinutes = 15) {
+  const lines = ["# Productivity Dice export", ""];
+
+  lines.push("## Dice rolls", "");
+  const chains = inferQuestionChains(state.rolls || [], maxGapMinutes);
+  if (!chains.length) lines.push("No rolls logged yet.", "");
+  const byDate = new Map();
+  for (const c of chains) {
+    if (!byDate.has(c.lisbonDate)) byDate.set(c.lisbonDate, []);
+    byDate.get(c.lisbonDate).push(c);
+  }
+  for (const [date, dayChains] of byDate) {
+    lines.push("### " + date, "");
+    dayChains.forEach((c, i) => {
+      const time = c.startLisbonTime === c.endLisbonTime ? c.startLisbonTime : c.startLisbonTime + " to " + c.endLisbonTime;
+      lines.push("Chain " + (i + 1) + " (" + time + " Lisbon, " + c.rollCount + (c.rollCount === 1 ? " roll" : " rolls") + ")", "");
+      for (const r of c.rolls) {
+        lines.push("- " + r.lisbonTime + " | " + r.roll + " (" + r.label + ") | " + cleanMd(r.question) + (r.outcome ? " | " + r.outcome : ""));
+      }
+      lines.push("");
+    });
+  }
+
+  lines.push("## Topic lists", "");
+  const lists = state.lists || [];
+  if (!lists.length) lines.push("No lists yet.", "");
+  for (const l of lists) {
+    lines.push("### " + cleanMd(l.name), "");
+    if (!l.items.length) lines.push("- (no items)");
+    for (const it of l.items) lines.push("- " + cleanMd(it.text));
+    lines.push("");
+  }
+
+  lines.push("## Phone-logged NP closes", "");
+  const closes = [...(state.npCloses || [])].sort((a, b) => a.date.localeCompare(b.date));
+  if (!closes.length) lines.push("No NP closes logged on this phone.", "");
+  for (const c of closes) {
+    lines.push("- " + c.date + " | " + c.verdict + (c.rankAfter ? ", " + c.rankAfter : "") + (c.note ? " | " + cleanMd(c.note) : ""));
+  }
+  if (closes.length) lines.push("");
+  return lines.join("\n");
+}
+
+// Strict check before importing. Returns { ok, error, counts } and never mutates anything.
+export function validateImport(parsed) {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ok: false, error: "This file is not a Productivity Dice backup." };
+  }
+  const hasRolls = Array.isArray(parsed.rolls);
+  const hasLists = Array.isArray(parsed.lists);
+  const hasCloses = Array.isArray(parsed.npCloses);
+  if (!hasRolls && !hasLists && !hasCloses) {
+    return { ok: false, error: "This file has no rolls, lists or NP closes. Nothing was changed." };
+  }
+  if (parsed.app != null && parsed.app !== "productivity-dice") {
+    return { ok: false, error: "This backup comes from a different app. Nothing was changed." };
+  }
+  if (parsed.rolls != null && !hasRolls) return { ok: false, error: "The rolls section is damaged. Nothing was changed." };
+  if (parsed.lists != null && !hasLists) return { ok: false, error: "The lists section is damaged. Nothing was changed." };
+  if (parsed.npCloses != null && !hasCloses) return { ok: false, error: "The NP closes section is damaged. Nothing was changed." };
+  if (hasRolls) {
+    const bad = parsed.rolls.filter((r) => !(r && Number.isInteger(r.roll) && r.roll >= 1 && r.roll <= 6)).length;
+    if (bad) return { ok: false, error: bad + " roll(s) in this file are invalid. Nothing was changed." };
+  }
+  if (hasLists) {
+    const bad = parsed.lists.filter((l) => !(l && typeof l === "object" && (l.items == null || Array.isArray(l.items)))).length;
+    if (bad) return { ok: false, error: bad + " list(s) in this file are invalid. Nothing was changed." };
+  }
+  if (hasCloses) {
+    const bad = parsed.npCloses.filter((c) => !(c && typeof c.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(c.date) && VERDICTS.includes(c.verdict))).length;
+    if (bad) return { ok: false, error: bad + " NP close(s) in this file are invalid. Nothing was changed." };
+  }
+  return {
+    ok: true,
+    error: "",
+    counts: {
+      rolls: hasRolls ? parsed.rolls.length : 0,
+      lists: hasLists ? parsed.lists.length : 0,
+      npCloses: hasCloses ? parsed.npCloses.length : 0,
+    },
+  };
+}
+
+// Remove one phone-logged NP close by id. Seed entries are not stored here, so they cannot be deleted.
+export function deleteLocalNpClose(state, id) {
+  return { ...state, npCloses: (state.npCloses || []).filter((c) => c.id !== id) };
+}
+
+// Question text for tiebreaking a picked list item.
+export function askDiceQuestion(itemText) {
+  const t = String(itemText ?? "").trim().replace(/[?.!]+$/, "");
+  return t ? "Do: " + t + "?" : "";
+}
+
+// ---- Imported NP history (private JSON imported on the device) ----
+
+export const NP_SEED_TYPE = "np-history-seed";
+
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function romanOrNull(v) {
+  return typeof v === "string" && romanToInt(v) ? v : null;
+}
+
+// Clean an imported NP history object. Drops invalid entries and gaps, sorts by date.
+export function normalizeImportedNp(raw) {
+  const out = emptyImportedNp();
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  out.sourceDate = typeof raw.sourceDate === "string" && DATE_RE.test(raw.sourceDate) ? raw.sourceDate : null;
+  out.currentRank = romanOrNull(raw.currentRank);
+  if (Array.isArray(raw.entries)) {
+    const byDate = new Map();
+    for (const e of raw.entries) {
+      if (!e || typeof e !== "object" || typeof e.date !== "string" || !DATE_RE.test(e.date) || !VERDICTS.includes(e.verdict)) continue;
+      byDate.set(e.date, {
+        date: e.date,
+        verdict: e.verdict,
+        rankBefore: romanOrNull(e.rankBefore),
+        rankAfter: romanOrNull(e.rankAfter),
+        summary: String(e.summary ?? "").trim(),
+        lever: String(e.lever ?? "").trim(),
+        note: String(e.note ?? "").trim(),
+      });
+    }
+    out.entries = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
+  }
+  if (Array.isArray(raw.gaps)) {
+    out.gaps = raw.gaps
+      .filter((g) => g && typeof g === "object" && DATE_RE.test(g.from) && DATE_RE.test(g.to) && g.from <= g.to)
+      .map((g) => ({ from: g.from, to: g.to, reason: String(g.reason ?? "").trim() }));
+  }
+  return out;
+}
+
+// Strict check for an NP history file. Returns { ok, error, seed } and never mutates anything.
+export function validateNpSeedImport(parsed) {
+  const fail = (error) => ({ ok: false, error: error + " Nothing was changed.", seed: null });
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return fail("This file is not an NP history file.");
+  if (parsed.type !== NP_SEED_TYPE) return fail("This file is not an NP history file.");
+  if (!Array.isArray(parsed.entries)) return fail("The NP entries section is missing or damaged.");
+  if (!parsed.entries.length) return fail("This NP history file has no entries.");
+  const bad = parsed.entries.filter((e) => !(e && typeof e === "object" && typeof e.date === "string" && DATE_RE.test(e.date) && VERDICTS.includes(e.verdict))).length;
+  if (bad) return fail(bad + " NP entry(ies) in this file are invalid.");
+  if (parsed.gaps != null && !Array.isArray(parsed.gaps)) return fail("The gaps section is damaged.");
+  if (Array.isArray(parsed.gaps)) {
+    const badGaps = parsed.gaps.filter((g) => !(g && typeof g === "object" && DATE_RE.test(g.from) && DATE_RE.test(g.to))).length;
+    if (badGaps) return fail(badGaps + " gap(s) in this file are invalid.");
+  }
+  if (parsed.currentRank != null && !romanOrNull(parsed.currentRank)) return fail("The current rank is not a Roman numeral.");
+  return { ok: true, error: "", seed: normalizeImportedNp(parsed) };
+}
+
+// Decide what an imported JSON file is: "np-seed", "backup" or "unknown".
+export function classifyImport(parsed) {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return "unknown";
+  if (parsed.type === NP_SEED_TYPE) return "np-seed";
+  if (Array.isArray(parsed.rolls) || Array.isArray(parsed.lists) || Array.isArray(parsed.npCloses) || parsed.app === "productivity-dice") return "backup";
+  return "unknown";
+}
+
+// Store an imported NP history. Rolls, lists and phone-logged closes are kept as they are.
+export function applyNpSeedImport(state, seed) {
+  return { ...state, importedNp: normalizeImportedNp(seed) };
+}
+
+// Restore a full backup. If the backup has no imported NP history, the one on this device is kept.
+export function applyBackupImport(state, parsed) {
+  const next = normalizeState(parsed);
+  if (!parsed || typeof parsed !== "object" || parsed.importedNp == null) {
+    next.importedNp = normalizeImportedNp(state && state.importedNp);
+  }
+  return next;
+}
+
+// JSON backup payload including the imported NP history.
+export function exportJsonPayload(state, now = new Date()) {
+  return {
+    app: "productivity-dice",
+    exportedAt: now.toISOString(),
+    schemaVersion: SCHEMA_VERSION,
+    rolls: state.rolls || [],
+    lists: state.lists || [],
+    npCloses: state.npCloses || [],
+    importedNp: normalizeImportedNp(state.importedNp),
+  };
+}
+
+// Status text after an NP history import, for example "Imported 12 NP entries (rank V).".
+export function npImportMessage(seed) {
+  const s = normalizeImportedNp(seed);
+  const rank = computeNpStats(s.entries).currentRank || s.currentRank;
+  const n = s.entries.length;
+  return "Imported " + n + " NP " + (n === 1 ? "entry" : "entries") + (rank ? " (rank " + rank + ")" : "") + ".";
+}
