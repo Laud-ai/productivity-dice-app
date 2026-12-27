@@ -1265,3 +1265,15 @@ export function upDayTrees(rolls, npEntries) {
   const upDates = new Set((npEntries || []).filter((e) => e.verdict === "UP").map((e) => e.date));
   return buildChoiceTrees(rolls).filter((t) => t.rolls.some((r) => upDates.has(r.lisbonDate)));
 }
+
+// ---- Lists view: search / filter ----
+// Case-insensitive match on list title or any item text. Empty query returns all lists.
+export function filterLists(lists, query) {
+  const q = String(query ?? "").trim().toLowerCase();
+  const all = Array.isArray(lists) ? lists : [];
+  if (!q) return [...all];
+  return all.filter((l) => {
+    if (String(l.name ?? "").toLowerCase().includes(q)) return true;
+    return (l.items || []).some((it) => String(it.text ?? "").toLowerCase().includes(q));
+  });
+}

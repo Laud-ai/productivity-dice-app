@@ -53,6 +53,7 @@ import {
   makeListPick,
   addListPick,
   deleteListPick,
+  filterLists,
 } from "./logic.js";
 import {
   SYNC_STORAGE_KEY,
@@ -584,23 +585,132 @@ $("#new-list-form").addEventListener("submit", (e) => {
   const input = $("#new-list-name");
   if (!input.value.trim()) return;
   state = addList(state, input.value);
+  const created = state.lists[state.lists.length - 1];
+  if (created) expandedListIds.add(created.id);
   input.value = "";
+  if (listFilter && created && !filterLists([created], listFilter).length) setListFilter("");
   save();
   renderLists();
+  const ta = created && document.querySelector('[data-list-id="' + CSS.escape(created.id) + '"] textarea');
+  if (ta) ta.focus();
 });
+
+const expandedListIds = new Set();
+const collapsedPickResults = new Map(); // listId -> last pick text, shown on collapsed rows
+let listFilter = "";
+
+function setListFilter(value) {
+  listFilter = String(value ?? "");
+  $("#list-search").value = listFilter;
+  $("#list-search-clear").hidden = listFilter.length === 0;
+}
+
+$("#list-search").addEventListener("input", (e) => {
+  listFilter = e.target.value;
+  $("#list-search-clear").hidden = listFilter.length === 0;
+  renderLists();
+});
+$("#list-search-clear").addEventListener("click", () => {
+  setListFilter("");
+  renderLists();
+  $("#list-search").focus();
+});
+
+function toggleList(listId) {
+  if (expandedListIds.has(listId)) expandedListIds.delete(listId);
+  else expandedListIds.add(listId);
+  renderLists();
+}
+
+function pickFromListAndLog(listId) {
+  const pick = pickFromList(state.lists, listId, lastListPick[listId] ?? null);
+  if (!pick) return null;
+  lastListPick[listId] = pick.itemId;
+  collapsedPickResults.set(listId, pick.text);
+  state = addListPick(state, makeListPick(pick, "single"));
+  save();
+  vibrate(15);
+  return pick;
+}
+
+function showInlinePick(listId, text) {
+  const fresh = document.querySelector('[data-list-id="' + CSS.escape(listId) + '"]');
+  if (!fresh) return;
+  const again = fresh.querySelector(".pick-inline");
+  if (!again) return;
+  again.hidden = false;
+  again.querySelector(".pick-item").textContent = text;
+  const btn = again.querySelector(".btn");
+  if (btn) btn.dataset.pickText = text;
+}
 
 function renderLists() {
   const root = $("#lists");
   root.replaceChildren();
   $("#lists-empty").hidden = state.lists.length > 0;
+  for (const id of [...expandedListIds]) if (!state.lists.some((l) => l.id === id)) expandedListIds.delete(id);
 
   renderRecentPicks();
-  for (const list of state.lists) {
-    const card = el("section", "card list-card");
+  const query = listFilter.trim();
+  const visible = filterLists(state.lists, query);
+  const countEl = $("#list-filter-count");
+  countEl.hidden = !query;
+  countEl.textContent = query ? "Showing " + visible.length + " of " + state.lists.length + " lists" : "";
+  const noMatch = $("#lists-no-match");
+  noMatch.hidden = !(query && state.lists.length && !visible.length);
+  noMatch.textContent = 'No lists match "' + query + '"';
+  $("#list-filter").hidden = state.lists.length === 0;
+
+  for (const list of visible) {
+    const expanded = expandedListIds.has(list.id);
+    const card = el("section", "card list-card" + (expanded ? " expanded" : " collapsed"));
     card.dataset.listId = list.id;
 
-    const head = el("div", "list-head");
-    head.appendChild(el("h2", "list-name", list.name));
+    const head = el("div", "list-head compact-head");
+    const toggle = el("button", "list-toggle");
+    toggle.type = "button";
+    toggle.setAttribute("aria-expanded", String(expanded));
+    toggle.setAttribute("aria-label", (expanded ? "Collapse " : "Expand ") + list.name);
+    toggle.appendChild(el("span", "chevron" + (expanded ? " open" : ""), "\u203a"));
+    const titleWrap = el("span", "list-title-wrap");
+    titleWrap.appendChild(el("span", "list-name", list.name));
+    titleWrap.appendChild(el("span", "list-count muted small", list.items.length + (list.items.length === 1 ? " item" : " items")));
+    toggle.appendChild(titleWrap);
+    toggle.addEventListener("click", () => toggleList(list.id));
+    head.appendChild(toggle);
+
+    const quickPick = el("button", "btn small-btn primary quick-pick", "Pick");
+    quickPick.type = "button";
+    quickPick.disabled = list.items.length === 0;
+    quickPick.setAttribute("aria-label", "Pick random from " + list.name);
+    quickPick.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const pick = pickFromListAndLog(list.id);
+      if (!pick) return;
+      renderLists();
+      showInlinePick(list.id, pick.text);
+    });
+    head.appendChild(quickPick);
+    card.appendChild(head);
+
+    if (!expanded) {
+      const inline = el("div", "pick-inline collapsed-pick");
+      const last = collapsedPickResults.get(list.id);
+      inline.hidden = !last;
+      inline.appendChild(el("div", "pick-item", last || ""));
+      const acts = el("div", "pick-actions");
+      const ask = el("button", "btn", "Ask dice");
+      ask.type = "button";
+      if (last) ask.dataset.pickText = last;
+      ask.addEventListener("click", () => { if (ask.dataset.pickText) loadQuestion(askDiceQuestion(ask.dataset.pickText)); });
+      acts.appendChild(ask);
+      inline.appendChild(acts);
+      card.appendChild(inline);
+      root.appendChild(card);
+      continue;
+    }
+
+    const tools = el("div", "list-tools");
     const ren = el("button", "btn small-btn", "Rename");
     ren.type = "button";
     ren.addEventListener("click", async () => {
@@ -616,12 +726,14 @@ function renderLists() {
     delL.addEventListener("click", () => {
       if (confirm('Delete list "' + list.name + '" and its ' + list.items.length + " item(s)?")) {
         state = deleteList(state, list.id);
+        expandedListIds.delete(list.id);
+        collapsedPickResults.delete(list.id);
         save();
         renderLists();
       }
     });
-    head.append(ren, delL);
-    card.appendChild(head);
+    tools.append(ren, delL);
+    card.appendChild(tools);
 
     const actions = el("div", "list-actions");
     const pickBtn = el("button", "btn primary", "Pick random");
@@ -642,23 +754,10 @@ function renderLists() {
     inlineActs.appendChild(askBtn);
     inline.appendChild(inlineActs);
     pickBtn.addEventListener("click", () => {
-      const pick = pickFromList(state.lists, list.id, lastListPick[list.id] ?? null);
+      const pick = pickFromListAndLog(list.id);
       if (!pick) return;
-      lastListPick[list.id] = pick.itemId;
-      inline.hidden = false;
-      inlineItem.textContent = pick.text;
-      inlinePickText = pick.text;
-      state = addListPick(state, makeListPick(pick, "single"));
-      save();
       renderLists();
-      const fresh = document.querySelector('[data-list-id="' + CSS.escape(list.id) + '"]');
-      if (fresh) {
-        const again = fresh.querySelector(".pick-inline");
-        again.hidden = false;
-        again.querySelector(".pick-item").textContent = pick.text;
-        fresh.querySelector(".pick-inline .btn").dataset.pickText = pick.text;
-      }
-      vibrate(15);
+      showInlinePick(list.id, pick.text);
     });
     actions.appendChild(pickBtn);
     card.append(actions, inline);

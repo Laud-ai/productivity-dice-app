@@ -116,7 +116,17 @@
         <button type="submit" class="btn">Add list</button>
       </form>
 
+      <div class="list-filter" id="list-filter">
+        <div class="input-wrap">
+          <label for="list-search" class="sr-only">Filter lists</label>
+          <input id="list-search" type="search" placeholder="Filter lists..." autocomplete="off" enterkeyhint="search">
+          <button type="button" id="list-search-clear" class="icon-btn" aria-label="Clear filter" hidden>&times;</button>
+        </div>
+        <p id="list-filter-count" class="muted small" role="status" hidden></p>
+      </div>
+
       <div id="lists"></div>
+      <p id="lists-no-match" class="empty" hidden></p>
       <p id="lists-empty" class="empty">No lists yet. Create a list for a topic, then add tasks or items to it. Nothing is prefilled.</p>
 
       <section class="card" id="recent-picks-card" aria-labelledby="recent-picks-title">

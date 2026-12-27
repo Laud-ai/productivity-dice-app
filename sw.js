@@ -1,5 +1,5 @@
 // Offline cache-first service worker. Bump CACHE_VERSION when files change.
-const CACHE_VERSION = "productivity-dice-app-v3";
+const CACHE_VERSION = "productivity-dice-app-v4";
 const ASSETS = [
   "./",
   "./index.html",

@@ -883,3 +883,24 @@ test("V2 Markdown export: choice trees, versus, FAIL badge, list picks, saved tr
   assert.ok(!md.includes("Chain"));
   assert.ok(!md.includes(String.fromCharCode(0x2014)) && !md.includes("&" + "mdash;"));
 });
+
+// ---- Lists view filter ----
+import { filterLists } from "../logic.js";
+
+test("filterLists matches titles and item text, case-insensitive, empty query returns all", () => {
+  const lists = [
+    { id: "a", name: "Chores", items: [{ id: "1", text: "Wash dishes" }, { id: "2", text: "Laundry" }] },
+    { id: "b", name: "Reading", items: [{ id: "3", text: "Finish chapter" }] },
+    { id: "c", name: "Errands", items: [{ id: "4", text: "Post office" }, { id: "5", text: "Buy book" }] },
+  ];
+  assert.deepEqual(filterLists(lists, "").map((l) => l.id), ["a", "b", "c"]);
+  assert.deepEqual(filterLists(lists, "   ").map((l) => l.id), ["a", "b", "c"]);
+  assert.deepEqual(filterLists(lists, null).map((l) => l.id), ["a", "b", "c"]);
+  assert.deepEqual(filterLists(lists, "read").map((l) => l.id), ["b"]);
+  assert.deepEqual(filterLists(lists, "CHORES").map((l) => l.id), ["a"]);
+  assert.deepEqual(filterLists(lists, "laundry").map((l) => l.id), ["a"], "match via item text");
+  assert.deepEqual(filterLists(lists, "BOOK").map((l) => l.id), ["c"], "item match is case-insensitive");
+  assert.deepEqual(filterLists(lists, "zzz"), []);
+  assert.equal(lists.length, 3, "input not mutated");
+  assert.deepEqual(filterLists(undefined, "x"), []);
+});

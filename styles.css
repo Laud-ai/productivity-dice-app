@@ -454,3 +454,20 @@ input[type="date"] {
 .tree-seq li { margin: 3px 0 3px calc(var(--depth, 0) * 16px); }
 .step-btn { background: none; border: 0; color: inherit; font: inherit; text-align: left; padding: 4px 0; cursor: pointer; min-height: 32px; }
 #recent-picks-card { margin-top: 14px; }
+
+/* Lists: collapsed rows and filter */
+.list-filter { margin: 4px 0 10px; }
+.list-filter input { width: 100%; box-sizing: border-box; min-height: 44px; }
+.list-filter input::-webkit-search-cancel-button { display: none; }
+#list-filter-count { margin: 6px 2px 0; }
+.list-card.collapsed { padding-top: 8px; padding-bottom: 8px; }
+.compact-head { gap: 8px; }
+.list-toggle { flex: 1 1 auto; min-width: 0; min-height: 48px; display: flex; align-items: center; gap: 10px; padding: 4px 2px; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.list-title-wrap { display: flex; flex-direction: column; min-width: 0; }
+.list-title-wrap .list-name { font-size: 17px; font-weight: 700; overflow-wrap: anywhere; }
+.list-count { line-height: 1.2; }
+.chevron { flex: 0 0 auto; display: inline-block; font-size: 24px; line-height: 1; color: var(--muted, #a3abba); transition: transform 0.15s ease; }
+.chevron.open { transform: rotate(90deg); }
+.quick-pick { flex: 0 0 auto; min-width: 64px; min-height: 44px; }
+.list-tools { display: flex; justify-content: flex-end; gap: 6px; margin: 2px 0 8px; }
+.collapsed-pick { margin-top: 6px; }
