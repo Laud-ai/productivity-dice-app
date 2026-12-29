@@ -54,12 +54,36 @@ import {
   addListPick,
   deleteListPick,
   filterLists,
+  NOTES_STORAGE_KEY,
+  emptyNotesDoc,
+  normalizeNotesDoc,
+  addNote,
+  addNotes,
+  editNote,
+  deleteNote,
+  splitBulkNotes,
+  filterNotes,
+  notesNewestFirst,
+  notesToText,
+  notesMarkdown,
+  conflictCopyId,
+  SUGGESTIONS_CACHE_KEY,
+  SUGGESTION_RUN_KEY,
+  DISMISSALS_MIRROR_KEY,
+  parseSuggestions,
+  mergeDismissals,
+  dismissSuggestion,
+  visibleSuggestions,
+  suggestionPlacement,
+  templateFromSuggestion,
 } from "./logic.js";
 import {
   SYNC_STORAGE_KEY,
   validateRepoSlug,
   pullNpHistory,
   syncStateTwoWay,
+  syncNotesTwoWay,
+  pullSuggestions,
   describeSyncError,
 } from "./sync.js";
 import { NP_SEED } from "./np-seed.js";
@@ -84,7 +108,12 @@ function save(options = {}) {
   } catch {
     alert("Could not save on this device. Storage may be full or blocked.");
   }
+  mirrorDismissalsSafe();
   if (options.sync !== false) scheduleSync();
+}
+
+function mirrorDismissalsSafe() {
+  try { if (typeof mirrorDismissals === "function") mirrorDismissals(); } catch {}
 }
 
 function tone(roll) {
@@ -107,10 +136,12 @@ function el(tag, cls, text) {
 }
 
 // ---------- Tabs ----------
-const TITLES = { roll: "Roll", lists: "Lists", np: "NP & Insights" };
+const TITLES = { roll: "Roll", lists: "Lists", notes: "Notes", np: "NP & Insights" };
 
 function showTab(name) {
   if (!TITLES[name]) name = "roll";
+  if (window.__pdNotesReady) flushNoteEditor();
+  if (window.__pdNotesReady && name !== "roll") disarmSuggestion();
   for (const s of document.querySelectorAll(".tab")) s.hidden = s.id !== "tab-" + name;
   for (const b of document.querySelectorAll(".tabbtn")) {
     const on = b.dataset.tab === name;
@@ -121,6 +152,8 @@ function showTab(name) {
   $("#screen-title").textContent = TITLES[name];
   if (location.hash !== "#" + name) history.replaceState(null, "", "#" + name);
   window.scrollTo(0, 0);
+  if (window.__pdNotesReady && name === "notes") renderNotes();
+  if (window.__pdNotesReady && name === "roll") renderSuggested();
   if (name === "np") {
     renderDataSummary();
     renderNp();
@@ -223,6 +256,7 @@ for (const b of document.querySelectorAll("#branch-switch .seg")) {
 $("#branch-target").addEventListener("change", (e) => { branchTargetId = e.target.value; });
 
 function startBranch(rollId, mode) {
+  if (window.__pdNotesReady) disarmSuggestion();
   showTab("roll");
   setBranch(mode, rollId);
   window.scrollTo(0, 0);
@@ -251,8 +285,14 @@ function doRoll() {
     entry = makeRoll(q, rollD6());
   }
   hint.textContent = "";
-  const target = branchMode !== "root" ? state.rolls.find((r) => r.id === branchTargetId) : null;
-  entry = placeInTree(entry, target ? branchMode : "root", target);
+  const armed = suggestionArmed;
+  suggestionArmed = null;
+  if (armed && suggestionRun && suggestionRun.suggestionId === armed.suggestionId) {
+    entry = placeSuggestionEntry(entry, armed.index);
+  } else {
+    const target = branchMode !== "root" ? state.rolls.find((r) => r.id === branchTargetId) : null;
+    entry = placeInTree(entry, target ? branchMode : "root", target);
+  }
   state.rolls.unshift(entry);
   latestId = entry.id;
   save();
@@ -271,6 +311,7 @@ function doRoll() {
   syncClear();
   // Stay on the same branch target so several branches from one roll are easy.
   if (branchMode !== "root") fillBranchTargets();
+  renderSuggested();
 }
 
 function setFail(rollId) {
@@ -534,6 +575,7 @@ let lastAllPickText = null;
 
 // Put a question in the Roll input and go to the Roll tab.
 function loadQuestion(text) {
+  if (window.__pdNotesReady) disarmSuggestion();
   showTab("roll");
   questionInput.value = text;
   syncClear();
@@ -833,13 +875,14 @@ function stamp() {
 }
 
 $("#export-json").addEventListener("click", () => {
-  const payload = exportJsonPayload(state);
+  flushNoteEditor();
+  const payload = { ...exportJsonPayload(state), notes: notesDoc.notes, deletedNotes: notesDoc.deleted };
   download("productivity-dice-" + stamp() + ".json", JSON.stringify(payload, null, 2), "application/json");
   $("#data-status").textContent = "JSON backup downloaded.";
 });
 
 $("#export-md").addEventListener("click", () => {
-  download("productivity-dice-" + stamp() + ".md", exportMarkdown(state), "text/markdown");
+  download("productivity-dice-" + stamp() + ".md", fullMarkdown(), "text/markdown");
   $("#data-status").textContent = "Markdown downloaded.";
 });
 
@@ -866,7 +909,7 @@ async function copyText(text) {
 
 $("#copy-md").addEventListener("click", async () => {
   const btn = $("#copy-md");
-  const ok = await copyText(exportMarkdown(state));
+  const ok = await copyText(fullMarkdown());
   if (ok) {
     btn.textContent = "Copied";
     $("#data-status").textContent = "Markdown copied to the clipboard.";
@@ -915,6 +958,16 @@ async function importParsed(parsed, status) {
     return false;
   }
   state = incoming;
+  // Older backups without notes leave existing notes alone.
+  if (Array.isArray(parsed.notes)) {
+    flushNoteEditor();
+    notesDoc = normalizeNotesDoc({ notes: parsed.notes, deleted: parsed.deletedNotes });
+    saveNotes();
+    openNoteId = null;
+    $("#note-editor").value = "";
+    renderNotes();
+  }
+  state = withMirroredDismissals(state);
   latestId = null;
   $("#result").hidden = true;
   save();
@@ -1216,6 +1269,7 @@ function renderUpTrees(entries) {
 }
 
 function loadTemplateStep(q) {
+  if (window.__pdNotesReady) disarmSuggestion();
   if (q.mode === "versus") {
     setRollMode("versus");
     showTab("roll");
@@ -1566,10 +1620,43 @@ async function runSync(reason) {
       syncAgain = true;
     }
     applyMerged(merged);
+    // Notes live in their own private file. A notes problem never stops the rest of the sync.
+    try {
+      flushNoteEditor();
+      const notesSnapshot = JSON.stringify(notesDoc);
+      const nr = await syncNotesTwoWay(cfg, notesDoc, fetch, 2, loadNotesBase());
+      if (nr.invalidRemote) {
+        notesSyncError = "Notes sync error: sync/notes.json on GitHub is unreadable or invalid. It was not overwritten, and your notes stay on this device.";
+      } else {
+        notesSyncError = "";
+        let mergedNotes = nr.mergedDoc;
+        flushNoteEditor();
+        if (JSON.stringify(notesDoc) !== notesSnapshot) {
+          const { mergeNotesDocs } = await import("./logic.js");
+          mergedNotes = mergeNotesDocs(notesDoc, mergedNotes, nr.base || loadNotesBase());
+          syncAgain = true;
+        }
+        applySyncedNotes(mergedNotes);
+        if (nr.base) saveNotesBase(nr.mergedDoc);
+      }
+    } catch (e) {
+      notesSyncError = "Notes sync error: " + describeSyncError(e) + ". Your notes stay on this device.";
+    }
+    renderNotesList();
+    // Suggested themes: read only. Missing, invalid or failed reads keep the last good cache.
+    try {
+      const sg = await pullSuggestions(cfg);
+      if (sg.status === "ok") {
+        suggestionsDoc = sg.doc;
+        saveSuggestionsCache();
+        renderSuggested();
+      }
+    } catch {}
     syncCfg.lastSyncIso = result.syncedAtIso;
     storeSyncCfg();
     setSyncStatus("synced", "Synced at " + hhmm(result.syncedAtIso) + " Lisbon");
     if (npNote) $("#sync-status").textContent += "." + npNote;
+    if (notesSyncError) $("#sync-status").textContent += " " + notesSyncError;
   } catch (e) {
     const msg = describeSyncError(e);
     setSyncStatus(msg.startsWith("Offline") ? "offline" : "error", msg);
@@ -1622,3 +1709,497 @@ if (syncCfg) {
   if (navigator.onLine) runSync("open");
   else setSyncStatus("offline", "Offline (saved locally)");
 }
+
+// ---------- Notes ----------
+let notesReady = false;
+let notesDoc = loadNotes();
+let openNoteId = null;
+let noteSaveTimer = null;
+let pendingNoteDelete = null;
+let notesSearch = "";
+let notesSyncError = "";
+
+function loadNotes() {
+  try {
+    const raw = localStorage.getItem(NOTES_STORAGE_KEY);
+    return raw ? normalizeNotesDoc(JSON.parse(raw)) : emptyNotesDoc();
+  } catch {
+    return emptyNotesDoc();
+  }
+}
+
+const NOTES_BASE_KEY = "productivity-dice:notes-base:v1";
+function loadNotesBase() {
+  try { return JSON.parse(localStorage.getItem(NOTES_BASE_KEY) || "null"); } catch { return null; }
+}
+function saveNotesBase(doc) {
+  try {
+    const base = {};
+    for (const n of doc.notes || []) base[n.id] = n.text;
+    localStorage.setItem(NOTES_BASE_KEY, JSON.stringify(base));
+  } catch {}
+}
+
+function saveNotes() {
+  try {
+    localStorage.setItem(NOTES_STORAGE_KEY, JSON.stringify(notesDoc));
+  } catch {
+    alert("Could not save notes on this device. Storage may be full or blocked.");
+  }
+}
+
+function noteEditor() { return $("#note-editor"); }
+
+function setNoteStatus(text) {
+  const s = $("#note-save-status");
+  if (s) s.textContent = text;
+}
+
+// Save whatever is in the editor. Creates a note on first non-empty text.
+function flushNoteEditor() {
+  clearTimeout(noteSaveTimer);
+  const ta = noteEditor();
+  if (!ta) return;
+  const text = ta.value;
+  if (openNoteId) {
+    const exists = notesDoc.notes.some((n) => n.id === openNoteId);
+    if (!exists) {
+      // Deleted elsewhere while typing: keep what is typed as the same note only if the user changed it.
+      if (!text.trim()) return;
+      if (ta.dataset.base === text) return;
+      const iso = new Date().toISOString();
+      notesDoc = { ...notesDoc, notes: [{ id: openNoteId, text, createdAt: iso, updatedAt: iso }, ...notesDoc.notes] };
+    } else {
+      const current = notesDoc.notes.find((n) => n.id === openNoteId);
+      // Sync may have changed this note while the editor stayed open.
+      if (ta.dataset.base !== undefined && text === ta.dataset.base) {
+        if (current.text !== text && document.activeElement !== ta) {
+          ta.value = current.text;
+          ta.dataset.base = current.text;
+        }
+        return;
+      }
+      if (ta.dataset.base !== undefined && current.text !== ta.dataset.base && current.text !== text) {
+        const copyId = conflictCopyId(openNoteId, current);
+        if (!notesDoc.notes.some((n) => n.id === copyId)) {
+          notesDoc = { ...notesDoc, notes: [{ id: copyId, text: current.text, createdAt: current.updatedAt || current.createdAt, updatedAt: current.updatedAt, conflictOf: openNoteId }, ...notesDoc.notes] };
+        }
+      }
+      const before = notesDoc;
+      notesDoc = editNote(notesDoc, openNoteId, text);
+      if (notesDoc === before) return;
+    }
+  } else {
+    if (!text.trim()) return;
+    const r = addNote(notesDoc, text);
+    notesDoc = r.doc;
+    openNoteId = r.note.id;
+  }
+  ta.dataset.base = text;
+  saveNotes();
+  setNoteStatus("Saved");
+  renderNotesList();
+  updateNoteDeleteButton();
+  scheduleSync();
+}
+
+function scheduleNoteSave() {
+  setNoteStatus("Saving...");
+  clearTimeout(noteSaveTimer);
+  noteSaveTimer = setTimeout(flushNoteEditor, 500);
+}
+
+function updateNoteDeleteButton() {
+  const b = $("#note-delete");
+  b.hidden = !openNoteId || !notesDoc.notes.some((n) => n.id === openNoteId);
+  b.textContent = pendingNoteDelete && pendingNoteDelete === openNoteId ? "Tap again to delete" : "Delete";
+}
+
+function openNote(id) {
+  flushNoteEditor();
+  const n = notesDoc.notes.find((x) => x.id === id);
+  if (!n) return;
+  openNoteId = id;
+  const ta = noteEditor();
+  ta.value = n.text;
+  ta.dataset.base = n.text;
+  pendingNoteDelete = null;
+  setNoteStatus("");
+  updateNoteDeleteButton();
+  renderNotesList();
+  ta.focus();
+}
+
+function startNewNote() {
+  flushNoteEditor();
+  openNoteId = null;
+  const ta = noteEditor();
+  ta.value = "";
+  ta.dataset.base = "";
+  pendingNoteDelete = null;
+  setNoteStatus("");
+  updateNoteDeleteButton();
+  renderNotesList();
+  ta.focus();
+}
+
+noteEditor().addEventListener("input", scheduleNoteSave);
+noteEditor().addEventListener("blur", flushNoteEditor);
+$("#note-new").addEventListener("click", startNewNote);
+$("#note-delete").addEventListener("click", () => {
+  flushNoteEditor();
+  if (!openNoteId) return;
+  if (pendingNoteDelete === openNoteId) {
+    const id = openNoteId;
+    pendingNoteDelete = null;
+    notesDoc = deleteNote(notesDoc, id);
+    saveNotes();
+    openNoteId = null;
+    noteEditor().value = "";
+    noteEditor().dataset.base = "";
+    setNoteStatus("Deleted");
+    updateNoteDeleteButton();
+    renderNotesList();
+    scheduleSync();
+  } else {
+    pendingNoteDelete = openNoteId;
+    updateNoteDeleteButton();
+    setTimeout(() => { pendingNoteDelete = null; updateNoteDeleteButton(); }, 3000);
+  }
+});
+
+function addBulkNotes(mode) {
+  flushNoteEditor();
+  const ta = $("#notes-bulk-text");
+  const parts = splitBulkNotes(ta.value, mode);
+  const status = $("#notes-bulk-status");
+  if (!parts.length) {
+    status.textContent = "Paste some text first.";
+    return;
+  }
+  notesDoc = addNotes(notesDoc, parts).doc;
+  saveNotes();
+  ta.value = "";
+  status.textContent = "Added " + parts.length + (parts.length === 1 ? " note." : " notes.");
+  renderNotesList();
+  scheduleSync();
+}
+$("#notes-bulk-one").addEventListener("click", () => addBulkNotes("one"));
+$("#notes-bulk-lines").addEventListener("click", () => addBulkNotes("lines"));
+
+$("#notes-search").addEventListener("input", (e) => {
+  notesSearch = e.target.value;
+  $("#notes-search-clear").hidden = !notesSearch;
+  renderNotesList();
+});
+$("#notes-search-clear").addEventListener("click", () => {
+  notesSearch = "";
+  $("#notes-search").value = "";
+  $("#notes-search-clear").hidden = true;
+  renderNotesList();
+  $("#notes-search").focus();
+});
+
+$("#notes-copy-all").addEventListener("click", async () => {
+  flushNoteEditor();
+  const btn = $("#notes-copy-all");
+  if (!notesDoc.notes.length) {
+    $("#notes-count").textContent = "No notes to copy.";
+    return;
+  }
+  const ok = await copyText(notesToText(notesDoc.notes));
+  btn.textContent = ok ? "Copied" : "Copy failed";
+  setTimeout(() => { btn.textContent = "Copy all"; }, 1800);
+});
+
+function notePreview(text) {
+  const first = String(text).split(/\r?\n/).find((l) => l.trim()) || "";
+  return first.length > 90 ? first.slice(0, 89) + "..." : first;
+}
+
+function renderNotesList() {
+  const box = $("#notes-list");
+  if (!box) return;
+  box.replaceChildren();
+  const all = notesNewestFirst(notesDoc.notes);
+  const shown = filterNotes(all, notesSearch);
+  const count = $("#notes-count");
+  if (notesSearch.trim()) count.textContent = "Showing " + shown.length + " of " + all.length + " notes";
+  else count.textContent = all.length + (all.length === 1 ? " note" : " notes");
+  const empty = $("#notes-empty");
+  empty.hidden = shown.length > 0;
+  empty.textContent = all.length ? 'No notes match "' + notesSearch.trim() + '"' : "No notes yet.";
+  for (const n of shown) {
+    const b = el("button", "note-row" + (n.id === openNoteId ? " open" : ""));
+    b.type = "button";
+    b.dataset.noteId = n.id;
+    const main = el("span", "note-preview", notePreview(n.text) || "(empty note)");
+    b.appendChild(main);
+    const meta = [];
+    if (n.conflictOf) meta.push("Conflict copy");
+    if (n.updatedAt) {
+      const p = lisbonParts(new Date(n.updatedAt));
+      meta.push(p.lisbonDate + " " + p.lisbonTime.slice(0, 5));
+    }
+    b.appendChild(el("span", "note-meta muted small", meta.join(" | ")));
+    b.addEventListener("click", () => openNote(n.id));
+    box.appendChild(b);
+  }
+  const err = $("#notes-sync-error");
+  err.hidden = !notesSyncError;
+  err.textContent = notesSyncError;
+}
+
+function renderNotes() {
+  renderNotesList();
+  updateNoteDeleteButton();
+}
+
+function fullMarkdown() {
+  flushNoteEditor();
+  return exportMarkdown(state).replace(/\n*$/, "\n") + "\n" + notesMarkdown(notesDoc);
+}
+
+// Apply notes merged by sync without disturbing the open editor.
+function applySyncedNotes(merged) {
+  const ta = noteEditor();
+  const focused = document.activeElement === ta;
+  notesDoc = normalizeNotesDoc(merged);
+  saveNotes();
+  if (openNoteId && ta && !focused) {
+    const n = notesDoc.notes.find((x) => x.id === openNoteId);
+    if (n && ta.value === (ta.dataset.base ?? ta.value) && n.text !== ta.value) {
+      ta.value = n.text;
+      ta.dataset.base = n.text;
+    }
+  }
+  if (ta && openNoteId) ta.dataset.base = ta.dataset.base ?? ta.value;
+  renderNotesList();
+  updateNoteDeleteButton();
+}
+
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") flushNoteEditor(); });
+window.addEventListener("pagehide", flushNoteEditor);
+
+// ---------- Suggested roll themes ----------
+let suggestionsDoc = loadSuggestionsCache();
+let suggestionRun = loadSuggestionRun();
+let suggestionArmed = null; // { suggestionId, index } while the form holds a suggestion question
+let openSuggestionId = null;
+
+function loadSuggestionsCache() {
+  try {
+    const raw = localStorage.getItem(SUGGESTIONS_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = parseSuggestions(raw);
+    return parsed.ok ? parsed.doc : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveSuggestionsCache() {
+  try {
+    if (suggestionsDoc) localStorage.setItem(SUGGESTIONS_CACHE_KEY, JSON.stringify(suggestionsDoc));
+  } catch {}
+}
+
+function loadSuggestionRun() {
+  try {
+    const raw = localStorage.getItem(SUGGESTION_RUN_KEY);
+    const r = raw ? JSON.parse(raw) : null;
+    return r && typeof r.suggestionId === "string" && r.rolled && typeof r.rolled === "object" ? r : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveSuggestionRun() {
+  try {
+    if (suggestionRun) localStorage.setItem(SUGGESTION_RUN_KEY, JSON.stringify(suggestionRun));
+    else localStorage.removeItem(SUGGESTION_RUN_KEY);
+  } catch {}
+}
+
+function loadDismissalMirror() {
+  try {
+    return JSON.parse(localStorage.getItem(DISMISSALS_MIRROR_KEY) || "[]");
+  } catch {
+    return [];
+  }
+}
+
+function withMirroredDismissals(st) {
+  return { ...st, suggestionDismissals: mergeDismissals(st.suggestionDismissals, loadDismissalMirror()) };
+}
+
+function mirrorDismissals() {
+  try {
+    localStorage.setItem(DISMISSALS_MIRROR_KEY, JSON.stringify(mergeDismissals(state.suggestionDismissals, loadDismissalMirror())));
+  } catch {}
+}
+
+state = withMirroredDismissals(state);
+
+function disarmSuggestion() {
+  suggestionArmed = null;
+}
+
+function currentSuggestion(id) {
+  const list = suggestionsDoc && suggestionsDoc.suggestions ? suggestionsDoc.suggestions : [];
+  return list.find((s) => s.id === id) || null;
+}
+
+function placeSuggestionEntry(entry, index) {
+  const run = suggestionRun;
+  const s = currentSuggestion(run.suggestionId);
+  const questions = s ? s.questions : run.questions || [];
+  // Forget rolls deleted since.
+  const rolled = {};
+  for (const [k, id] of Object.entries(run.rolled || {})) if (state.rolls.some((r) => r.id === id)) rolled[k] = id;
+  const runRolls = Object.values(rolled).map((id) => state.rolls.find((r) => r.id === id)).filter(Boolean);
+  const treeRoot = runRolls.length ? state.rolls.find((r) => r.id === runRolls[0].treeId) : null;
+  const spot = suggestionPlacement(questions, rolled, index, treeRoot ? treeRoot.id : null);
+  const target = spot.targetId ? state.rolls.find((r) => r.id === spot.targetId) : null;
+  const placed = placeInTree(entry, target ? spot.branch : "root", target);
+  run.rolled = { ...rolled, [index]: placed.id };
+  if (!run.rootRollId || !state.rolls.some((r) => r.id === run.rootRollId)) run.rootRollId = placed.treeId;
+  saveSuggestionRun();
+  return placed;
+}
+
+function armSuggestionQuestion(s, index) {
+  const q = s.questions[index];
+  if (!q) return;
+  if (!suggestionRun || suggestionRun.suggestionId !== s.id) {
+    suggestionRun = { suggestionId: s.id, rolled: {}, rootRollId: null, questions: s.questions };
+    saveSuggestionRun();
+  }
+  setBranch("root");
+  loadTemplateStep(q);
+  suggestionArmed = { suggestionId: s.id, index };
+  renderSuggested();
+}
+
+questionInput.addEventListener("input", disarmSuggestion);
+$("#option-a").addEventListener("input", disarmSuggestion);
+$("#option-b").addEventListener("input", disarmSuggestion);
+for (const b of document.querySelectorAll("#branch-switch .seg, #mode-switch .seg")) b.addEventListener("click", disarmSuggestion);
+
+function renderSuggested() {
+  const box = $("#suggested");
+  if (!box) return;
+  const visible = visibleSuggestions(suggestionsDoc, state.suggestionDismissals);
+  const runSuggestion = suggestionRun ? currentSuggestion(suggestionRun.suggestionId) : null;
+  const runDismissed = !!suggestionRun && (state.suggestionDismissals || []).some((d) => d.id === suggestionRun.suggestionId) && !visible.some((s) => s.id === suggestionRun.suggestionId);
+  const showRun = !!suggestionRun && !runDismissed && !visible.some((s) => s.id === suggestionRun.suggestionId);
+  if (!visible.length && (!suggestionRun || runDismissed)) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  const chips = $("#suggested-chips");
+  chips.replaceChildren();
+  for (const s of visible) {
+    const c = el("button", "chip" + (openSuggestionId === s.id ? " active" : ""), s.name);
+    c.type = "button";
+    c.dataset.suggestionId = s.id;
+    c.setAttribute("aria-expanded", String(openSuggestionId === s.id));
+    c.addEventListener("click", () => {
+      openSuggestionId = openSuggestionId === s.id ? null : s.id;
+      renderSuggested();
+    });
+    chips.appendChild(c);
+  }
+  if (showRun || (!visible.length && suggestionRun)) {
+    const c = el("button", "chip", "Run: " + (runSuggestion ? runSuggestion.name : "suggested theme"));
+    c.type = "button";
+    c.addEventListener("click", () => { openSuggestionId = suggestionRun.suggestionId; renderSuggested(); });
+    chips.appendChild(c);
+  }
+  const detail = $("#suggested-detail");
+  const s = openSuggestionId ? currentSuggestion(openSuggestionId) : null;
+  if (!openSuggestionId || (!s && !(suggestionRun && suggestionRun.suggestionId === openSuggestionId))) {
+    detail.hidden = true;
+    detail.replaceChildren();
+    return;
+  }
+  detail.hidden = false;
+  detail.replaceChildren();
+  const questions = s ? s.questions : (suggestionRun && suggestionRun.questions) || [];
+  detail.appendChild(el("div", "suggested-title", s ? s.name : "Suggested theme"));
+  if (s && s.why) detail.appendChild(el("p", "suggested-why", s.why));
+  const run = suggestionRun && suggestionRun.suggestionId === openSuggestionId ? suggestionRun : null;
+  const ol = el("ol", "suggested-questions");
+  questions.forEach((q, i) => {
+    const li = el("li", q.branchType === "sibling" ? "side" : "");
+    li.style.setProperty("--depth", String(Math.min(q.depth || 0, 4)));
+    const done = run && run.rolled && run.rolled[i] && state.rolls.some((r) => r.id === run.rolled[i]);
+    const b = el("button", "step-btn" + (done ? " done" : "") + (suggestionArmed && suggestionArmed.index === i && suggestionArmed.suggestionId === openSuggestionId ? " armed" : ""));
+    b.type = "button";
+    b.dataset.qIndex = String(i);
+    if (q.branchType === "sibling") b.appendChild(el("span", "side-badge", "side"));
+    b.appendChild(document.createTextNode((done ? "Rolled: " : "") + q.text));
+    b.addEventListener("click", () => armSuggestionQuestion(s || { id: openSuggestionId, questions }, i));
+    li.appendChild(b);
+    ol.appendChild(li);
+  });
+  detail.appendChild(ol);
+  detail.appendChild(el("p", "muted small", "Tap a question to put it in the roll form, then roll. Rolls from this theme join one tree."));
+  const actions = el("div", "row suggested-actions");
+  if (s) {
+    const saved = (state.savedTrees || []).some((t) => t.sourceTreeId === "suggestion:" + s.id);
+    const saveBtn = el("button", "btn small-btn", saved ? "Saved" : "Save");
+    saveBtn.type = "button";
+    saveBtn.disabled = saved;
+    saveBtn.addEventListener("click", () => {
+      state = saveTemplate(state, templateFromSuggestion(s));
+      save();
+      renderNp();
+      renderSuggested();
+    });
+    actions.appendChild(saveBtn);
+    const dis = el("button", "btn small-btn", "Dismiss");
+    dis.type = "button";
+    dis.addEventListener("click", () => {
+      state = { ...state, suggestionDismissals: dismissSuggestion(state.suggestionDismissals, s) };
+      mirrorDismissals();
+      save();
+      if (suggestionRun && suggestionRun.suggestionId === s.id) {
+        suggestionRun = null;
+        suggestionArmed = null;
+        saveSuggestionRun();
+      }
+      openSuggestionId = null;
+      renderSuggested();
+    });
+    actions.appendChild(dis);
+  }
+  if (run) {
+    const again = el("button", "btn small-btn", "Start again");
+    again.type = "button";
+    again.addEventListener("click", () => {
+      suggestionRun = { suggestionId: run.suggestionId, rolled: {}, rootRollId: null, questions };
+      suggestionArmed = null;
+      saveSuggestionRun();
+      renderSuggested();
+    });
+    const fin = el("button", "btn small-btn", "Finish run");
+    fin.type = "button";
+    fin.addEventListener("click", () => {
+      suggestionRun = null;
+      suggestionArmed = null;
+      saveSuggestionRun();
+      renderSuggested();
+    });
+    actions.appendChild(again);
+    actions.appendChild(fin);
+  }
+  detail.appendChild(actions);
+}
+
+
+window.__pdNotesReady = true;
+renderSuggested();
+renderNotes();
+if ((location.hash || "#roll").slice(1) === "notes") showTab("notes");

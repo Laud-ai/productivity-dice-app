@@ -157,6 +157,7 @@ export function emptyState() {
     deletedListPickIds: [],
     savedTrees: [],
     deletedSavedTreeIds: [],
+    suggestionDismissals: [],
   };
 }
 
@@ -316,6 +317,7 @@ export function normalizeState(raw) {
   s.deletedListIds = normalizeTombstones(raw.deletedListIds);
   s.deletedNpLogDates = normalizeTombstones(raw.deletedNpLogDates, true);
   s.importedNp = normalizeImportedNp(raw.importedNp);
+  s.suggestionDismissals = normalizeDismissals(raw.suggestionDismissals);
   return s;
 }
 
@@ -671,6 +673,9 @@ export function validateImport(parsed) {
     const bad = parsed.npCloses.filter((c) => !(c && typeof c.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(c.date) && VERDICTS.includes(c.verdict))).length;
     if (bad) return { ok: false, error: bad + " NP close(s) in this file are invalid. Nothing was changed." };
   }
+  if (parsed.notes != null && !notesDocIsStrictlyValid({ notes: parsed.notes, deleted: parsed.deletedNotes })) {
+    return { ok: false, error: "The notes section is damaged. Nothing was changed." };
+  }
   return {
     ok: true,
     error: "",
@@ -962,11 +967,12 @@ export function toSyncDoc(state, now = new Date()) {
     deletedListPickIds: s.deletedListPickIds,
     savedTrees: s.savedTrees,
     deletedSavedTreeIds: s.deletedSavedTreeIds,
+    suggestionDismissals: s.suggestionDismissals,
   };
 }
 
 export function emptySyncDoc() {
-  return { version: 1, updatedAt: null, rolls: [], deletedRollIds: [], lists: [], deletedListIds: [], npLogs: [], deletedNpLogDates: [], listPicks: [], deletedListPickIds: [], savedTrees: [], deletedSavedTreeIds: [] };
+  return { version: 1, updatedAt: null, rolls: [], deletedRollIds: [], lists: [], deletedListIds: [], npLogs: [], deletedNpLogDates: [], listPicks: [], deletedListPickIds: [], savedTrees: [], deletedSavedTreeIds: [], suggestionDismissals: [] };
 }
 
 // Merge local app state with a remote sync document. Returns a new app state.
@@ -991,6 +997,8 @@ export function mergeSyncState(localState, remoteState) {
     deletedListPickIds,
     savedTrees: mergeById(local.savedTrees, remote.savedTrees, tombMap(deletedSavedTreeIds)),
     deletedSavedTreeIds,
+    // Union, so dismissals dropped by an older app version rewriting state.json come back from the local copy.
+    suggestionDismissals: mergeDismissals(local.suggestionDismissals, remote.suggestionDismissals),
     importedNp: local.importedNp,
   };
 }
@@ -1011,6 +1019,7 @@ export function syncContentEquals(a, b) {
       deletedListPickIds: strip(d.deletedListPickIds || []).sort((p, q) => p.id.localeCompare(q.id)),
       savedTrees: [...(d.savedTrees || [])].sort((p, q) => p.id.localeCompare(q.id)),
       deletedSavedTreeIds: strip(d.deletedSavedTreeIds || []).sort((p, q) => p.id.localeCompare(q.id)),
+      suggestionDismissals: normalizeDismissals(d.suggestionDismissals),
     });
   };
   return pick(a) === pick(b);
@@ -1276,4 +1285,383 @@ export function filterLists(lists, query) {
     if (String(l.name ?? "").toLowerCase().includes(q)) return true;
     return (l.items || []).some((it) => String(it.text ?? "").toLowerCase().includes(q));
   });
+}
+
+// ---- Notes (separate local store and separate private sync file) ----
+
+export const NOTES_STORAGE_KEY = "productivity-dice:notes:v1";
+
+export function emptyNotesDoc() {
+  return { version: 1, notes: [], deleted: [] };
+}
+
+// A notes document is valid when it is an object with a notes array.
+export function notesDocIsValid(parsed) {
+  return !!parsed && typeof parsed === "object" && !Array.isArray(parsed) && Array.isArray(parsed.notes);
+}
+
+// Clean a notes document. Note text is kept exactly as stored (no trimming).
+export function normalizeNotesDoc(raw) {
+  const out = emptyNotesDoc();
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  const seen = new Set();
+  if (Array.isArray(raw.notes)) {
+    for (const n of raw.notes) {
+      if (!n || typeof n !== "object" || typeof n.text !== "string") continue;
+      const id = typeof n.id === "string" && n.id ? n.id : null;
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const note = {
+        id,
+        text: n.text,
+        createdAt: validIso(n.createdAt) || validIso(n.updatedAt) || null,
+        updatedAt: validIso(n.updatedAt) || validIso(n.createdAt) || null,
+      };
+      if (typeof n.conflictOf === "string" && n.conflictOf) note.conflictOf = n.conflictOf;
+      out.notes.push(note);
+    }
+  }
+  out.deleted = normalizeTombstones(raw.deleted ?? raw.deletedNoteIds);
+  return out;
+}
+
+// Strict check used for the remote file: any damaged note makes the whole file invalid,
+// so it is never overwritten.
+export function notesDocIsStrictlyValid(parsed) {
+  if (!notesDocIsValid(parsed)) return false;
+  for (const n of parsed.notes) {
+    if (!n || typeof n !== "object" || typeof n.id !== "string" || !n.id || typeof n.text !== "string") return false;
+  }
+  const del = parsed.deleted ?? parsed.deletedNoteIds;
+  if (del != null && !Array.isArray(del)) return false;
+  return true;
+}
+
+export function addNote(doc, text, now = new Date(), id = newId()) {
+  const d = normalizeNotesDoc(doc);
+  const iso = now.toISOString();
+  const note = { id, text: String(text ?? ""), createdAt: iso, updatedAt: iso };
+  return { doc: { ...d, notes: [note, ...d.notes] }, note };
+}
+
+export function addNotes(doc, texts, now = new Date(), idFn = newId) {
+  let d = normalizeNotesDoc(doc);
+  const added = [];
+  for (const t of texts) {
+    const r = addNote(d, t, now, idFn());
+    d = r.doc;
+    added.push(r.note);
+  }
+  // Keep the pasted order: first pasted line ends up first.
+  const ids = new Set(added.map((n) => n.id));
+  d = { ...d, notes: [...added, ...d.notes.filter((n) => !ids.has(n.id))] };
+  return { doc: d, added };
+}
+
+// Update a note's text. Unchanged text does not bump updatedAt.
+export function editNote(doc, id, text, now = new Date()) {
+  const d = normalizeNotesDoc(doc);
+  const t = String(text ?? "");
+  let changed = false;
+  const notes = d.notes.map((n) => {
+    if (n.id !== id || n.text === t) return n;
+    changed = true;
+    return { ...n, text: t, updatedAt: now.toISOString() };
+  });
+  return changed ? { ...d, notes } : d;
+}
+
+export function deleteNote(doc, id, now = new Date()) {
+  const d = normalizeNotesDoc(doc);
+  if (!d.notes.some((n) => n.id === id)) return d;
+  return { ...d, notes: d.notes.filter((n) => n.id !== id), deleted: addTombstone(d.deleted, id, false, now) };
+}
+
+// Bulk entry. mode "lines": one note per non-blank line, each line kept as typed.
+// mode "one": the whole block as one note, exactly as typed. Blank input gives no notes.
+export function splitBulkNotes(text, mode) {
+  const raw = String(text ?? "");
+  if (mode === "lines") return raw.split(/\r?\n/).filter((line) => line.trim() !== "");
+  return raw.trim() ? [raw] : [];
+}
+
+export function filterNotes(notes, query) {
+  const q = String(query ?? "").trim().toLowerCase();
+  const all = Array.isArray(notes) ? notes : [];
+  if (!q) return [...all];
+  return all.filter((n) => String(n.text ?? "").toLowerCase().includes(q));
+}
+
+export function notesNewestFirst(notes) {
+  return [...(notes || [])].sort((a, b) => timeOf(b.updatedAt || b.createdAt) - timeOf(a.updatedAt || a.createdAt));
+}
+
+// Copy all: notes newest first, separated by a blank line. Text itself is unchanged.
+export function notesToText(notes) {
+  return notesNewestFirst(notes).map((n) => n.text).join("\n\n");
+}
+
+function shortHash(str) {
+  let h = 5381;
+  for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) >>> 0;
+  return h.toString(36);
+}
+
+// Deterministic id so both devices create the same conflict copy.
+export function conflictCopyId(noteId, loser) {
+  return "conflict-" + noteId + "-" + shortHash(String(loser.text) + "\u0000" + String(loser.updatedAt || ""));
+}
+
+// Two-way merge of notes.
+// - Newer updatedAt wins for the same id.
+// - A deletion wins over an edit that is the same age or older; an edit made after the deletion restores the note.
+// - If both sides edited the same note to different texts, the losing text is kept as a separate
+//   "conflict copy" note (marked with conflictOf) instead of being dropped.
+export function mergeNotesDocs(localRaw, remoteRaw, syncedBase = null) {
+  const local = normalizeNotesDoc(localRaw);
+  const remote = normalizeNotesDoc(remoteRaw);
+  const deleted = unionTombstones(local.deleted, remote.deleted);
+  const tombs = tombMap(deleted);
+  const lmap = new Map(local.notes.map((n) => [n.id, n]));
+  const rmap = new Map(remote.notes.map((n) => [n.id, n]));
+  const ids = [...new Set([...local.notes.map((n) => n.id), ...remote.notes.map((n) => n.id)])];
+  const result = new Map();
+  const copies = [];
+  for (const id of ids) {
+    const a = lmap.get(id);
+    const b = rmap.get(id);
+    let winner;
+    let loser = null;
+    if (a && b) {
+      const ta = timeOf(a.updatedAt);
+      const tb = timeOf(b.updatedAt);
+      if (ta > tb) { winner = a; loser = b; }
+      else if (tb > ta) { winner = b; loser = a; }
+      else if (a.text <= b.text) { winner = a; loser = b; }
+      else { winner = b; loser = a; }
+      if (loser.text === winner.text) loser = null;
+    } else {
+      winner = a || b;
+    }
+    if (isTombstoned(tombs.get(id), winner.updatedAt)) continue;
+    result.set(id, winner);
+    // If the losing text is the version both sides last synced, it is an earlier version, not a concurrent edit.
+    const ancestor = syncedBase && Object.prototype.hasOwnProperty.call(syncedBase, id) && syncedBase[id] === (loser && loser.text);
+    if (loser && !ancestor && !isTombstoned(tombs.get(id), loser.updatedAt)) {
+      copies.push({
+        id: conflictCopyId(id, loser),
+        text: loser.text,
+        createdAt: loser.updatedAt || loser.createdAt || null,
+        updatedAt: loser.updatedAt || null,
+        conflictOf: id,
+      });
+    }
+  }
+  for (const c of copies) {
+    if (result.has(c.id)) continue;
+    if (isTombstoned(tombs.get(c.id), c.updatedAt)) continue;
+    result.set(c.id, c);
+  }
+  return { version: 1, notes: notesNewestFirst([...result.values()]), deleted };
+}
+
+export function notesContentEquals(a, b) {
+  const key = (doc) => {
+    const d = normalizeNotesDoc(doc);
+    return JSON.stringify({
+      notes: [...d.notes].sort((x, y) => x.id.localeCompare(y.id)).map((n) => [n.id, n.text, n.updatedAt, n.conflictOf || null]),
+      deleted: [...d.deleted].sort((x, y) => x.id.localeCompare(y.id)),
+    });
+  };
+  return key(a) === key(b);
+}
+
+// Markdown section for notes. Note text is written exactly as typed.
+export function notesMarkdown(doc) {
+  const d = normalizeNotesDoc(doc);
+  const lines = ["## Notes", ""];
+  if (!d.notes.length) lines.push("No notes yet.", "");
+  for (const n of notesNewestFirst(d.notes)) {
+    const when = n.updatedAt ? lisbonParts(new Date(n.updatedAt)) : null;
+    lines.push("### Note" + (when ? " (" + when.lisbonDate + " " + when.lisbonTime.slice(0, 5) + " Lisbon)" : "") + (n.conflictOf ? " (conflict copy)" : ""), "");
+    lines.push(n.text, "");
+  }
+  return lines.join("\n");
+}
+
+// ---- Suggested roll themes (read-only file written elsewhere) ----
+
+export const SUGGESTIONS_CACHE_KEY = "productivity-dice:suggestions:v1";
+export const SUGGESTION_RUN_KEY = "productivity-dice:suggestion-run:v1";
+export const DISMISSALS_MIRROR_KEY = "productivity-dice:suggestion-dismissals:v1";
+
+function normalizeSuggestionQuestion(q) {
+  if (!q || typeof q !== "object") return null;
+  const mode = q.mode === "versus" ? "versus" : "question";
+  const text = String(q.text ?? "").trim() || (mode === "versus" ? (String(q.optionA ?? "").trim() + " vs " + String(q.optionB ?? "").trim()) : "");
+  if (!text.trim() || text.trim() === "vs") return null;
+  return {
+    text,
+    mode,
+    optionA: mode === "versus" ? String(q.optionA ?? "") : null,
+    optionB: mode === "versus" ? String(q.optionB ?? "") : null,
+    depth: Number.isInteger(q.depth) && q.depth >= 0 ? q.depth : 0,
+    branchType: ["root", "child", "sibling"].includes(q.branchType) ? q.branchType : "root",
+  };
+}
+
+// Parse suggestions.json text. Returns { ok, doc, skipped, error }.
+// Partly invalid files keep their valid suggestions and count the skipped ones.
+export function parseSuggestions(text) {
+  let parsed;
+  try {
+    parsed = JSON.parse(String(text ?? ""));
+  } catch {
+    return { ok: false, doc: null, skipped: 0, error: "invalid JSON" };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !Array.isArray(parsed.suggestions)) {
+    return { ok: false, doc: null, skipped: 0, error: "unexpected shape" };
+  }
+  if (parsed.type != null && parsed.type !== "tree-suggestions") {
+    return { ok: false, doc: null, skipped: 0, error: "unexpected type" };
+  }
+  const suggestions = [];
+  const seen = new Set();
+  let skipped = 0;
+  for (const s of parsed.suggestions) {
+    if (!s || typeof s !== "object" || typeof s.id !== "string" || !s.id || seen.has(s.id) || !Array.isArray(s.questions)) { skipped++; continue; }
+    const questions = s.questions.map(normalizeSuggestionQuestion).filter(Boolean);
+    if (!questions.length) { skipped++; continue; }
+    seen.add(s.id);
+    suggestions.push({
+      id: s.id,
+      name: String(s.name ?? "").trim() || questions[0].text,
+      why: typeof s.why === "string" ? s.why : "",
+      basedOnDates: Array.isArray(s.basedOnDates) ? s.basedOnDates.filter((d) => typeof d === "string") : [],
+      questions,
+      createdAt: validIso(s.createdAt),
+      updatedAt: validIso(s.updatedAt) || validIso(s.createdAt) || validIso(parsed.updatedAt),
+    });
+  }
+  return {
+    ok: true,
+    skipped,
+    error: "",
+    doc: {
+      type: "tree-suggestions",
+      version: 1,
+      updatedAt: validIso(parsed.updatedAt),
+      generatedBy: typeof parsed.generatedBy === "string" ? parsed.generatedBy : "",
+      suggestions,
+    },
+  };
+}
+
+export function normalizeDismissals(arr) {
+  if (!Array.isArray(arr)) return [];
+  const map = new Map();
+  for (const d of arr) {
+    if (!d || typeof d !== "object" || typeof d.id !== "string" || !d.id) continue;
+    const at = validIso(d.updatedAt);
+    const prev = map.get(d.id);
+    if (!prev || timeOf(at) > timeOf(prev.updatedAt)) map.set(d.id, { id: d.id, updatedAt: at });
+  }
+  return [...map.values()].sort((a, b) => a.id.localeCompare(b.id));
+}
+
+export function mergeDismissals(...lists) {
+  return normalizeDismissals(lists.flatMap((l) => (Array.isArray(l) ? l : [])));
+}
+
+export function dismissSuggestion(dismissals, suggestion) {
+  return mergeDismissals(dismissals, [{ id: suggestion.id, updatedAt: suggestion.updatedAt || null }]);
+}
+
+// A dismissed suggestion stays hidden unless the same id later has a newer updatedAt.
+export function isSuggestionDismissed(suggestion, dismissals) {
+  const d = normalizeDismissals(dismissals).find((x) => x.id === suggestion.id);
+  if (!d) return false;
+  return timeOf(suggestion.updatedAt) <= timeOf(d.updatedAt);
+}
+
+export function visibleSuggestions(doc, dismissals) {
+  const list = doc && Array.isArray(doc.suggestions) ? doc.suggestions : [];
+  return list.filter((s) => !isSuggestionDismissed(s, dismissals));
+}
+
+// Parent question index for each question, from depth and branchType. null means tree root level.
+export function suggestionParents(questions) {
+  const qs = questions || [];
+  const parent = qs.map(() => null);
+  const depthOf = (i) => (Number.isInteger(qs[i].depth) ? qs[i].depth : 0);
+  for (let i = 0; i < qs.length; i++) {
+    const d = depthOf(i);
+    if (d <= 0 || qs[i].branchType === "root") { parent[i] = null; continue; }
+    if (qs[i].branchType === "sibling") {
+      let prev = -1;
+      for (let j = i - 1; j >= 0; j--) {
+        if (depthOf(j) === d) { prev = j; break; }
+        if (depthOf(j) < d) break;
+      }
+      if (prev >= 0) { parent[i] = parent[prev]; continue; }
+    }
+    let p = null;
+    for (let j = i - 1; j >= 0; j--) {
+      if (depthOf(j) < d) { p = j; break; }
+    }
+    parent[i] = p;
+  }
+  return parent;
+}
+
+// Where a roll of question qi goes in the run's tree.
+// rolled: { [questionIndex]: rollId } for questions already rolled in this run.
+// Returns { branch: "root" | "child" | "sibling", targetId }.
+export function suggestionPlacement(questions, rolled, qi, actualRootId = null) {
+  const parents = suggestionParents(questions);
+  const rolledIds = Object.keys(rolled || {}).filter((k) => rolled[k]);
+  if (!rolledIds.length) return { branch: "root", targetId: null };
+  const rootRollId = actualRootId || rolled[0] || rolled[rolledIds.map(Number).sort((a, b) => a - b)[0]];
+  // Rolling the same question again: side branch of the earlier roll.
+  if (rolled[qi]) return { branch: "sibling", targetId: rolled[qi] };
+  const q = questions[qi] || {};
+  if (q.branchType === "sibling") {
+    const d = Number.isInteger(q.depth) ? q.depth : 0;
+    for (let j = qi - 1; j >= 0; j--) {
+      const dj = Number.isInteger(questions[j].depth) ? questions[j].depth : 0;
+      if (dj === d) {
+        if (rolled[j]) return { branch: "sibling", targetId: rolled[j] };
+        break;
+      }
+      if (dj < d) break;
+    }
+  }
+  let p = parents[qi];
+  while (p != null) {
+    if (rolled[p]) return { branch: "child", targetId: rolled[p] };
+    p = parents[p];
+  }
+  // Skipped ancestors: attach under the tree root, unless this roll is the root itself.
+  if (rootRollId && !(parents[qi] == null && rolled[0] == null && qi === 0)) return { branch: "child", targetId: rootRollId };
+  return { branch: "child", targetId: rootRollId };
+}
+
+export function templateFromSuggestion(s, now = new Date(), id = newId()) {
+  return {
+    id,
+    name: String(s.name || "Suggested theme").slice(0, 80),
+    sourceTreeId: "suggestion:" + s.id,
+    sourceDate: null,
+    fromUpDay: false,
+    questions: (s.questions || []).map((q) => ({ ...q })),
+    createdAt: now.toISOString(),
+    updatedAt: now.toISOString(),
+  };
+}
+
+// Map of note id to text, remembered after each successful notes sync.
+export function notesBaseMap(doc) {
+  const out = {};
+  for (const n of normalizeNotesDoc(doc).notes) out[n.id] = n.text;
+  return out;
 }

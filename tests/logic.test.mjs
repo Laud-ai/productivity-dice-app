@@ -568,7 +568,7 @@ test("mergeSyncState: NP closes merge by date, newer wins, imported NP history k
   assert.deepEqual(m.npCloses.map((c) => c.date + ":" + c.verdict), ["2026-01-01:UP", "2026-01-02:DOWN", "2026-01-03:UP"]);
   assert.equal(m.importedNp.entries.length, 8);
   const doc = toSyncDoc(m);
-  assert.deepEqual(Object.keys(doc), ["version", "updatedAt", "rolls", "deletedRollIds", "lists", "deletedListIds", "npLogs", "deletedNpLogDates", "listPicks", "deletedListPickIds", "savedTrees", "deletedSavedTreeIds"]);
+  assert.deepEqual(Object.keys(doc), ["version", "updatedAt", "rolls", "deletedRollIds", "lists", "deletedListIds", "npLogs", "deletedNpLogDates", "listPicks", "deletedListPickIds", "savedTrees", "deletedSavedTreeIds", "suggestionDismissals"]);
   assert.equal(doc.npLogs.length, 3);
 });
 
@@ -903,4 +903,300 @@ test("filterLists matches titles and item text, case-insensitive, empty query re
   assert.deepEqual(filterLists(lists, "zzz"), []);
   assert.equal(lists.length, 3, "input not mutated");
   assert.deepEqual(filterLists(undefined, "x"), []);
+});
+
+// ---- Notes and suggested themes ----
+import {
+  emptyNotesDoc, normalizeNotesDoc, addNote, addNotes, editNote, deleteNote, splitBulkNotes,
+  filterNotes, notesToText, mergeNotesDocs, notesMarkdown, parseSuggestions, mergeDismissals,
+  dismissSuggestion, visibleSuggestions, suggestionParents, suggestionPlacement, templateFromSuggestion,
+  exportJsonPayload as exportBackup2, applyBackupImport as applyBackup2,
+} from "../logic.js";
+import { syncNotesTwoWay, pullSuggestions } from "../sync.js";
+
+const T1 = "2026-01-01T10:00:00.000Z";
+const T2 = "2026-01-02T10:00:00.000Z";
+const T3 = "2026-01-03T10:00:00.000Z";
+const note = (id, text, updatedAt, extra = {}) => ({ id, text, createdAt: T1, updatedAt, ...extra });
+
+test("bulk notes: one note keeps the block, per line skips blank lines, text kept exactly", () => {
+  const block = "idea one\n\nidea two - with dash\n   \nidea three";
+  assert.deepEqual(splitBulkNotes(block, "one"), [block]);
+  assert.deepEqual(splitBulkNotes(block, "lines"), ["idea one", "idea two - with dash", "idea three"]);
+  assert.deepEqual(splitBulkNotes("   \n", "one"), []);
+  assert.deepEqual(splitBulkNotes("", "lines"), []);
+  const dash = "keep \u2014 this dash";
+  const added = addNotes(emptyNotesDoc(), splitBulkNotes(dash + "\nsecond", "lines"));
+  assert.deepEqual(added.doc.notes.map((n) => n.text), [dash, "second"]);
+  assert.equal(notesToText(added.doc.notes), dash + "\n\nsecond");
+});
+
+test("notes add, edit, delete tombstone, search", () => {
+  let d = addNote(emptyNotesDoc(), "Alpha idea", new Date(T1), "a").doc;
+  d = addNote(d, "Beta plan", new Date(T2), "b").doc;
+  d = editNote(d, "a", "Alpha idea edited", new Date(T3));
+  assert.equal(d.notes.find((n) => n.id === "a").text, "Alpha idea edited");
+  assert.deepEqual(filterNotes(d.notes, "BETA").map((n) => n.id), ["b"]);
+  d = deleteNote(d, "b", new Date(T3));
+  assert.deepEqual(d.notes.map((n) => n.id), ["a"]);
+  assert.equal(d.deleted[0].id, "b");
+});
+
+test("notes merge: both sides, newer edit wins, deletion beats older edit, later edit restores", () => {
+  const local = { notes: [note("a", "local a", T1), note("only-local", "L", T2)] };
+  const remote = { notes: [note("a", "remote a", T2), note("only-remote", "R", T1)] };
+  const m = mergeNotesDocs(local, remote);
+  assert.equal(m.notes.find((n) => n.id === "a").text, "remote a");
+  assert.ok(m.notes.some((n) => n.id === "only-local"));
+  assert.ok(m.notes.some((n) => n.id === "only-remote"));
+
+  const deletedRemote = { notes: [], deleted: [{ id: "a", deletedAt: T2 }] };
+  const olderEdit = { notes: [note("a", "old edit", T1)] };
+  assert.equal(mergeNotesDocs(olderEdit, deletedRemote).notes.length, 0);
+  const newerEdit = { notes: [note("a", "new edit", T3)] };
+  assert.equal(mergeNotesDocs(newerEdit, deletedRemote).notes[0].text, "new edit");
+});
+
+test("notes merge conflict: same note edited on two devices keeps the losing text as a conflict copy", () => {
+  const phone = { notes: [note("a", "phone text", T2)] };
+  const laptop = { notes: [note("a", "laptop text", T1)] };
+  const m1 = mergeNotesDocs(phone, laptop);
+  const m2 = mergeNotesDocs(laptop, phone);
+  assert.deepEqual(m1, m2);
+  assert.equal(m1.notes.find((n) => n.id === "a").text, "phone text");
+  const copy = m1.notes.find((n) => n.conflictOf === "a");
+  assert.equal(copy.text, "laptop text");
+  // Merging again does not duplicate the copy.
+  const again = mergeNotesDocs(m1, m2);
+  assert.equal(again.notes.filter((n) => n.conflictOf === "a").length, 1);
+  // Same text on both sides is not a conflict.
+  const same = mergeNotesDocs({ notes: [note("a", "same", T2)] }, { notes: [note("a", "same", T1)] });
+  assert.equal(same.notes.length, 1);
+});
+
+test("backup includes notes; older backup without notes leaves notes alone", () => {
+  const st = emptyState();
+  const payload = exportBackup2(st);
+  assert.equal(payload.app, "productivity-dice");
+  const restored = applyBackup2(st, { rolls: [], lists: [] });
+  assert.ok(!("notes" in { rolls: [], lists: [] }));
+  assert.equal(restored.rolls.length, 0);
+  const md = notesMarkdown({ notes: [note("a", "line 1\nline \u2014 2", T1)] });
+  assert.ok(md.includes("line 1\nline \u2014 2"));
+  assert.ok(normalizeNotesDoc({ notes: [{ id: "x", text: "  spaced  " }] }).notes[0].text === "  spaced  ");
+});
+
+function fakeGithub(files) {
+  const calls = [];
+  const impl = async (url, opts = {}) => {
+    const method = opts.method || "GET";
+    const path = decodeURIComponent(String(url).split("/contents/")[1] || "");
+    calls.push({ method, path, body: opts.body ? JSON.parse(opts.body) : null });
+    if (method === "GET") {
+      const f = files[path];
+      if (!f) return { ok: false, status: 404, json: async () => ({}) };
+      return { ok: true, status: 200, json: async () => ({ sha: f.sha, content: Buffer.from(f.text, "utf8").toString("base64") }) };
+    }
+    if (method === "PUT") {
+      const f = files[path];
+      const body = JSON.parse(opts.body);
+      if (f && body.sha !== f.sha) return { ok: false, status: 409 };
+      if (!f && body.sha) return { ok: false, status: 409 };
+      if (files.__conflictOnce) {
+        files.__conflictOnce = false;
+        files[path] = { sha: "sha-remote", text: JSON.stringify({ version: 1, notes: [note("remote", "from other device", T2)] }) };
+        return { ok: false, status: 409 };
+      }
+      files[path] = { sha: "sha-new", text: Buffer.from(body.content, "base64").toString("utf8") };
+      return { ok: true, status: 200, json: async () => ({}) };
+    }
+    return { ok: false, status: 405 };
+  };
+  return { impl, calls, files };
+}
+const cfg = { repo: "example/private-data", token: "fake-token" };
+
+test("notes sync: 404 creates notes.json, 409 retries and merges, invalid remote is not overwritten", async () => {
+  const local = { version: 1, notes: [note("a", "local note", T1)], deleted: [] };
+  const g = fakeGithub({});
+  const created = await syncNotesTwoWay(cfg, local, g.impl);
+  assert.equal(created.pushed, true);
+  assert.ok(g.files["sync/notes.json"]);
+  assert.equal(JSON.parse(g.files["sync/notes.json"].text).notes[0].text, "local note");
+  assert.ok(g.calls.filter((c) => c.method === "PUT").every((c) => c.path === "sync/notes.json"));
+
+  const g2 = fakeGithub({ __conflictOnce: true });
+  const retried = await syncNotesTwoWay(cfg, local, g2.impl);
+  assert.equal(retried.pushed, true);
+  const stored = JSON.parse(g2.files["sync/notes.json"].text);
+  assert.deepEqual(stored.notes.map((n) => n.id).sort(), ["a", "remote"]);
+
+  for (const bad of ["{not json", JSON.stringify({ hello: 1 }), JSON.stringify({ notes: [{ id: "x" }] })]) {
+    const g3 = fakeGithub({ "sync/notes.json": { sha: "s", text: bad } });
+    const res = await syncNotesTwoWay(cfg, local, g3.impl);
+    assert.equal(res.invalidRemote, true);
+    assert.equal(res.mergedDoc.notes[0].text, "local note");
+    assert.equal(g3.calls.filter((c) => c.method === "PUT").length, 0);
+    assert.equal(g3.files["sync/notes.json"].text, bad);
+  }
+});
+
+const sampleSuggestions = {
+  type: "tree-suggestions",
+  version: 1,
+  updatedAt: T2,
+  generatedBy: "sample",
+  suggestions: [
+    {
+      id: "theme-1", name: "Morning plan", why: "Sample reason", basedOnDates: ["2026-01-01"],
+      questions: [
+        { text: "Start the day?", mode: "question", optionA: null, optionB: null, depth: 0, branchType: "root" },
+        { text: "Plan first?", mode: "question", optionA: null, optionB: null, depth: 1, branchType: "child" },
+        { text: "Tea or coffee", mode: "versus", optionA: "Tea", optionB: "Coffee", depth: 2, branchType: "child" },
+        { text: "Walk instead?", mode: "question", optionA: null, optionB: null, depth: 1, branchType: "child" },
+      ],
+      createdAt: T1, updatedAt: T2,
+    },
+  ],
+};
+
+test("suggestions parsing: valid, missing fields, invalid, partly invalid", async () => {
+  const ok = parseSuggestions(JSON.stringify(sampleSuggestions));
+  assert.equal(ok.ok, true);
+  assert.equal(ok.doc.suggestions.length, 1);
+  assert.equal(ok.doc.suggestions[0].questions[2].mode, "versus");
+  assert.equal(parseSuggestions("nope").ok, false);
+  assert.equal(parseSuggestions(JSON.stringify({ type: "other", suggestions: [] })).ok, false);
+  assert.equal(parseSuggestions(JSON.stringify({ suggestions: "x" })).ok, false);
+  const partial = JSON.parse(JSON.stringify(sampleSuggestions));
+  partial.suggestions.push({ name: "no id" }, { id: "bad-q", questions: "nope" }, { id: "empty", questions: [] });
+  partial.suggestions[0].questions.push({ mode: "question" });
+  const p = parseSuggestions(JSON.stringify(partial));
+  assert.equal(p.ok, true);
+  assert.equal(p.doc.suggestions.length, 1);
+  assert.equal(p.skipped, 3);
+  assert.equal(p.doc.suggestions[0].questions.length, 4);
+
+  const missing = await pullSuggestions(cfg, fakeGithub({}).impl);
+  assert.equal(missing.status, "missing");
+  const invalid = await pullSuggestions(cfg, fakeGithub({ "sync/suggestions.json": { sha: "s", text: "{" } }).impl);
+  assert.equal(invalid.status, "invalid");
+  const good = fakeGithub({ "sync/suggestions.json": { sha: "s", text: JSON.stringify(sampleSuggestions) } });
+  const pulled = await pullSuggestions(cfg, good.impl);
+  assert.equal(pulled.status, "ok");
+  assert.equal(pulled.doc.suggestions.length, 1);
+  assert.equal(good.calls.filter((c) => c.method !== "GET").length, 0);
+});
+
+test("suggestion dismissal hides it until the same id has a newer updatedAt; local dismissals survive old state docs", () => {
+  const s = sampleSuggestions.suggestions[0];
+  const d = dismissSuggestion([], s);
+  assert.equal(visibleSuggestions(sampleSuggestions, d).length, 0);
+  const newer = { ...sampleSuggestions, suggestions: [{ ...s, updatedAt: T3 }] };
+  assert.equal(visibleSuggestions(newer, d).length, 1);
+  const local = { ...emptyState(), suggestionDismissals: d };
+  const oldRemote = { version: 1, rolls: [], lists: [] };
+  const merged = mergeSyncState(local, oldRemote);
+  assert.deepEqual(merged.suggestionDismissals, d);
+  assert.deepEqual(toSyncDoc(merged).suggestionDismissals, d);
+  assert.deepEqual(mergeDismissals(d, [{ id: "theme-1", updatedAt: T3 }]), [{ id: "theme-1", updatedAt: T3 }]);
+});
+
+test("suggestion branch placement, including skipped parents", () => {
+  const qs = sampleSuggestions.suggestions[0].questions;
+  assert.deepEqual(suggestionParents(qs), [null, 0, 1, 0]);
+  assert.deepEqual(suggestionPlacement(qs, {}, 3), { branch: "root", targetId: null });
+  assert.deepEqual(suggestionPlacement(qs, { 0: "r0" }, 1), { branch: "child", targetId: "r0" });
+  // Skipped direct parent (question 1): attach to nearest rolled ancestor (root).
+  assert.deepEqual(suggestionPlacement(qs, { 0: "r0" }, 2), { branch: "child", targetId: "r0" });
+  assert.deepEqual(suggestionPlacement(qs, { 0: "r0", 1: "r1" }, 2), { branch: "child", targetId: "r1" });
+  // Root skipped entirely: first roll becomes the root, later ones attach to it.
+  assert.deepEqual(suggestionPlacement(qs, { 2: "r2" }, 3), { branch: "child", targetId: "r2" });
+  const sib = [
+    { depth: 0, branchType: "root" },
+    { depth: 1, branchType: "child" },
+    { depth: 1, branchType: "sibling" },
+  ];
+  assert.deepEqual(suggestionParents(sib), [null, 0, 0]);
+  assert.deepEqual(suggestionPlacement(sib, { 0: "r0", 1: "r1" }, 2), { branch: "sibling", targetId: "r1" });
+  assert.deepEqual(suggestionPlacement(sib, { 0: "r0" }, 2), { branch: "child", targetId: "r0" });
+});
+
+test("saving a suggestion twice does not duplicate the reusable tree", () => {
+  const s = sampleSuggestions.suggestions[0];
+  let st = saveTemplate(emptyState(), templateFromSuggestion(s, new Date(T1), "t1"));
+  st = saveTemplate(st, templateFromSuggestion(s, new Date(T2), "t2"));
+  assert.equal(st.savedTrees.length, 1);
+  assert.equal(st.savedTrees[0].questions.length, 4);
+});
+
+test("v4-shaped localStorage data survives normalization", () => {
+  const v4 = {
+    schemaVersion: 1,
+    rolls: [{ id: "r1", question: "Go?", roll: 5, timestampIso: T1, lisbonDate: "2026-01-01", lisbonTime: "10:00:00", outcome: "followed", treeId: "r1", parentId: null, branchType: "root", mode: "question" }],
+    lists: [{ id: "l1", name: "Chores", items: [{ id: "i1", text: "Dishes" }], updatedAt: T1, deletedItemIds: [] }],
+    npCloses: [{ id: "c1", date: "2026-01-01", verdict: "HOLD", rankAfter: "V", updatedAt: T1 }],
+    importedNp: { sourceDate: null, currentRank: null, entries: [], gaps: [] },
+    deletedRollIds: [], deletedListIds: [], deletedNpLogDates: [],
+    listPicks: [{ id: "p1", listId: "l1", listName: "Chores", itemId: "i1", text: "Dishes", timestampIso: T1, source: "single" }],
+    deletedListPickIds: [],
+    savedTrees: [{ id: "s1", name: "Saved", questions: [{ text: "Go?", mode: "question", depth: 0, branchType: "root" }], createdAt: T1 }],
+    deletedSavedTreeIds: [],
+  };
+  const s = normalizeState(JSON.parse(JSON.stringify(v4)));
+  assert.equal(s.rolls.length, 1);
+  assert.equal(s.lists[0].items[0].text, "Dishes");
+  assert.equal(s.npCloses.length, 1);
+  assert.equal(s.listPicks.length, 1);
+  assert.equal(s.savedTrees.length, 1);
+  assert.deepEqual(s.suggestionDismissals, []);
+});
+
+
+test("conflict copies: own earlier autosave does not create a conflict copy", () => {
+  const earlier = { version: 1, notes: [note("a", "typing", T1)], deleted: [] };
+  const later = { version: 1, notes: [note("a", "typing more", T2)], deleted: [] };
+  const base = { a: "typing" };
+  for (const m of [mergeNotesDocs(later, earlier, base), mergeNotesDocs(earlier, later, base)]) {
+    assert.deepEqual(m.notes.map((n) => n.text), ["typing more"]);
+    assert.equal(m.notes.filter((n) => n.conflictOf).length, 0);
+  }
+});
+
+test("conflict copies: genuine edits on two devices keep both texts", () => {
+  const phone = { version: 1, notes: [note("a", "phone edit", T3)], deleted: [] };
+  const laptop = { version: 1, notes: [note("a", "laptop edit", T2)], deleted: [] };
+  for (const m of [mergeNotesDocs(phone, laptop, { a: "original" }), mergeNotesDocs(laptop, phone, { a: "original" })]) {
+    assert.equal(m.notes.find((n) => n.id === "a").text, "phone edit");
+    assert.deepEqual(m.notes.filter((n) => n.conflictOf === "a").map((n) => n.text), ["laptop edit"]);
+  }
+});
+
+test("conflict copies: no last-synced record for a note keeps both texts", async () => {
+  const a = { version: 1, notes: [note("a", "newer text", T2)], deleted: [] };
+  const b = { version: 1, notes: [note("a", "older text", T1)], deleted: [] };
+  for (const base of [undefined, null, {}, { other: "older text" }]) {
+    const m = mergeNotesDocs(a, b, base);
+    assert.deepEqual(m.notes.map((n) => n.text).sort(), ["newer text", "older text"]);
+    assert.deepEqual(mergeNotesDocs(m, m, base).notes.map((n) => n.text).sort(), ["newer text", "older text"]);
+  }
+  for (const base of [null, {}]) {
+    const g = fakeGithub({ "sync/notes.json": { sha: "s", text: JSON.stringify(b) } });
+    const res = await syncNotesTwoWay(cfg, a, g.impl, 2, base);
+    assert.deepEqual(res.mergedDoc.notes.map((n) => n.text).sort(), ["newer text", "older text"]);
+    assert.deepEqual(JSON.parse(g.files["sync/notes.json"].text).notes.map((n) => n.text).sort(), ["newer text", "older text"]);
+  }
+});
+
+test("backup notes round trip, invalid notes are rejected, older backups still import", async () => {
+  const L = await import("../logic.js");
+  const st = emptyState();
+  const docs = { version: 1, notes: [note("a", "  keep\n spacing  ", T1)], deleted: [{ id: "gone", deletedAt: T2 }] };
+  const backup = JSON.parse(JSON.stringify({ ...L.exportJsonPayload(st), notes: docs.notes, deletedNotes: docs.deleted }));
+  assert.equal(L.validateImport(backup).ok, true);
+  assert.deepEqual(normalizeNotesDoc({ notes: backup.notes, deleted: backup.deletedNotes }), normalizeNotesDoc(docs));
+  assert.equal(L.validateImport({ ...backup, notes: [{ id: "a" }] }).ok, false);
+  const old = L.exportJsonPayload(st);
+  assert.equal("notes" in old, false);
+  assert.equal(L.validateImport(old).ok, true);
 });

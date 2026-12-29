@@ -22,6 +22,14 @@
   <main id="main">
     <!-- TAB 1: ROLL -->
     <section id="tab-roll" class="tab" aria-labelledby="screen-title">
+      <div id="suggested" class="suggested" hidden>
+        <div class="suggested-row">
+          <span class="suggested-label">Suggested</span>
+          <div id="suggested-chips" class="suggested-chips"></div>
+        </div>
+        <div id="suggested-detail" class="suggested-detail" hidden></div>
+      </div>
+
       <form id="roll-form" class="ask" autocomplete="off">
         <div class="segmented" role="group" aria-label="Roll mode" id="mode-switch">
           <button type="button" class="seg active" data-mode="question" aria-pressed="true">Question</button>
@@ -94,6 +102,45 @@
         <ul id="history-list" class="history-list"></ul>
         <p id="history-empty" class="empty">No rolls yet. Each roll starts a choice tree. Use + Lower or + Side on a roll to branch from it.</p>
       </section>
+    </section>
+
+    <!-- TAB: NOTES -->
+    <section id="tab-notes" class="tab" hidden>
+      <div class="card notes-editor-card">
+        <label for="note-editor" class="sr-only">Note</label>
+        <textarea id="note-editor" rows="5" placeholder="Write a note or a system idea"></textarea>
+        <div class="row notes-editor-actions">
+          <button type="button" id="note-new" class="btn primary">New note</button>
+          <button type="button" id="note-delete" class="btn danger" hidden>Delete</button>
+          <span id="note-save-status" class="muted small" role="status"></span>
+        </div>
+      </div>
+
+      <details class="card notes-bulk" id="notes-bulk">
+        <summary>Add notes in bulk</summary>
+        <label for="notes-bulk-text" class="sr-only">Bulk notes</label>
+        <textarea id="notes-bulk-text" rows="5" placeholder="Paste several ideas here"></textarea>
+        <div class="row">
+          <button type="button" id="notes-bulk-one" class="btn">One note</button>
+          <button type="button" id="notes-bulk-lines" class="btn">One note per line</button>
+        </div>
+        <p id="notes-bulk-status" class="hint" role="status"></p>
+      </details>
+
+      <div class="list-filter">
+        <div class="input-wrap">
+          <label for="notes-search" class="sr-only">Search notes</label>
+          <input id="notes-search" type="search" placeholder="Search notes..." autocomplete="off" enterkeyhint="search">
+          <button type="button" id="notes-search-clear" class="icon-btn" aria-label="Clear note search" hidden>&times;</button>
+        </div>
+        <div class="row notes-list-head">
+          <p id="notes-count" class="muted small" role="status"></p>
+          <button type="button" id="notes-copy-all" class="btn small-btn">Copy all</button>
+        </div>
+      </div>
+      <p id="notes-sync-error" class="hint notes-sync-error" role="status" hidden></p>
+      <div id="notes-list" class="notes-list"></div>
+      <p id="notes-empty" class="empty" hidden></p>
     </section>
 
     <!-- TAB 2: LISTS -->
@@ -277,6 +324,10 @@
     <button type="button" class="tabbtn" data-tab="lists">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 6h13M8 12h13M8 18h13"/><circle cx="4" cy="6" r="1.4"/><circle cx="4" cy="12" r="1.4"/><circle cx="4" cy="18" r="1.4"/></svg>
       <span>Lists</span>
+    </button>
+    <button type="button" class="tabbtn" data-tab="notes">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h14v16H5z"/><path d="M8 9h8M8 13h8M8 17h5"/></svg>
+      <span>Notes</span>
     </button>
     <button type="button" class="tabbtn" data-tab="np">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19V5M4 19h16"/><path d="M7 15l4-5 3 3 5-7"/></svg>
