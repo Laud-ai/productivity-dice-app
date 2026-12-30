@@ -1200,3 +1200,76 @@ test("backup notes round trip, invalid notes are rejected, older backups still i
   assert.equal("notes" in old, false);
   assert.equal(L.validateImport(old).ok, true);
 });
+
+// ---- V6: FAIL badge, NP chips and preserved NP closes ----
+test("FAIL is true only for outcome fail, including legacy and missing outcomes", async () => {
+  const L = await import("./../logic.js");
+  assert.equal(L.isFail({ outcome: "fail" }), true);
+  for (const entry of [{ outcome: "followed" }, { outcome: "rerolled" }, { outcome: "negotiated" }, { outcome: null }, {}, null]) {
+    assert.equal(L.isFail(entry), false);
+  }
+  const old = L.normalizeState({ rolls: [
+    { id: "a", question: "A?", roll: 2 },
+    { id: "b", question: "B?", roll: 5, outcome: "followed" },
+    { id: "c", question: "C?", roll: 5, outcome: "fail" },
+  ] });
+  assert.deepEqual(old.rolls.map((r) => L.isFail(r)), [false, false, true]);
+  const css = readFileSync(join(ROOT, "styles.css"), "utf8");
+  assert.match(css, /\.fail-badge\[hidden\]\s*\{\s*display:\s*none;\s*\}/);
+});
+
+test("NP day chips use structured good and bad fields and preserve them", async () => {
+  const L = await import("./../logic.js");
+  const raw = { entries: [
+    { date: "2026-01-01", verdict: "UP", summary: "Finished a sample task. Missed a walk.", good: ["Sample win", "", 3], bad: ["Sample setback"] },
+    { date: "2026-01-02", verdict: "HOLD", summary: "Read a chapter.", good: [], bad: [] },
+  ] };
+  const d = L.normalizeImportedNp(raw);
+  assert.deepEqual(d.entries[0].good, ["Sample win"]);
+  assert.deepEqual(d.entries[0].bad, ["Sample setback"]);
+  assert.deepEqual(L.npDayChips(d.entries[0]), [{ text: "Sample win", kind: "good" }, { text: "Sample setback", kind: "bad" }]);
+  assert.deepEqual(L.npDayChips(d.entries[1]), []);
+  assert.equal(d.entries[0].summary, raw.entries[0].summary);
+  const restored = L.applyBackupImport(L.emptyState(), JSON.parse(JSON.stringify(L.exportJsonPayload({ ...L.emptyState(), importedNp: d }))));
+  assert.deepEqual(restored.importedNp.entries[0].good, ["Sample win"]);
+});
+
+test("NP day chips fall back to short conservative items from existing text", async () => {
+  const L = await import("./../logic.js");
+  const entry = {
+    verdict: "DOWN",
+    summary: "Finished practice (3 sessions, 9.4 min); missed the bus, walked downtown at 10:30. No exercise. Did not finish the puzzle.",
+    lever: "Plan for tomorrow.",
+  };
+  assert.deepEqual(L.npDayChips(entry), [
+    { text: "Finished practice", kind: "good" },
+    { text: "missed the bus", kind: "bad" },
+    { text: "walked downtown at 10:30", kind: "neutral" },
+    { text: "No exercise", kind: "bad" },
+    { text: "Did not finish the puzzle", kind: "neutral" },
+  ]);
+  assert.deepEqual(L.npDayChips({ summary: "", note: "", lever: "" }), []);
+  assert.deepEqual(L.npDayChips({ lever: "Finish planning" }), [{ text: "Finish planning", kind: "neutral" }]);
+  const many = L.npDayChips({ summary: Array.from({ length: 12 }, (_, i) => "Item " + i + " " + "word ".repeat(15)).join(". ") });
+  assert.equal(many.length, 9);
+  assert.ok(many.slice(0, 8).every((c) => c.text.length <= 44));
+  assert.equal(many[8].text, "+4 more");
+});
+
+test("existing phone-logged NP closes survive storage, backup, sync and history merge", async () => {
+  const L = await import("./../logic.js");
+  const close = { id: "sample-close", date: "2026-01-02", verdict: "HOLD", rankAfter: "III", note: "Sample local close", updatedAt: "2026-01-02T20:00:00.000Z" };
+  const local = L.normalizeState({ schemaVersion: 1, rolls: [], lists: [], npCloses: [close], deletedNpLogDates: [{ date: "2025-12-31", deletedAt: "2026-01-01T00:00:00.000Z" }] });
+  assert.deepEqual(local.npCloses, [close]);
+  const backup = JSON.parse(JSON.stringify(L.exportJsonPayload(local)));
+  assert.equal(L.validateImport(backup).ok, true);
+  assert.deepEqual(L.applyBackupImport(L.emptyState(), backup).npCloses, [close]);
+  const doc = L.toSyncDoc(local);
+  assert.deepEqual(doc.npLogs, [close]);
+  const merged = L.mergeSyncState(L.emptyState(), doc);
+  assert.deepEqual(merged.npCloses, [close]);
+  assert.deepEqual(L.toSyncDoc(L.mergeSyncState(local, L.emptySyncDoc())).npLogs, [close]);
+  assert.equal(merged.deletedNpLogDates[0].date, "2025-12-31");
+  const history = L.mergeNpEntries([{ date: "2026-01-01", verdict: "UP", summary: "Sample imported day" }], merged.npCloses);
+  assert.deepEqual(history.map((e) => e.summary), ["Sample imported day", "Sample local close"]);
+});

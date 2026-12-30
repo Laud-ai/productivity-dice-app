@@ -18,8 +18,6 @@ import {
   pickFromAll,
   lisbonParts,
   newId,
-  romanToInt,
-  stepRank,
   mergeNpEntries,
   computeNpStats,
   getUpDayHighlights,
@@ -54,6 +52,7 @@ import {
   addListPick,
   deleteListPick,
   filterLists,
+  npDayChips,
   NOTES_STORAGE_KEY,
   emptyNotesDoc,
   normalizeNotesDoc,
@@ -327,7 +326,7 @@ function setFail(rollId) {
 
 function failButton(entry) {
   const failed = isFail(entry);
-  const b = el("button", "btn small-btn fail-btn" + (failed ? " active" : ""), failed ? "Undo FAIL" : "FAIL");
+  const b = el("button", "btn small-btn fail-btn" + (failed ? " active" : ""), failed ? "Undo FAIL" : "Mark as FAIL");
   b.type = "button";
   b.setAttribute("aria-pressed", String(failed));
   b.setAttribute("aria-label", (failed ? "Undo FAIL on: " : "Mark as FAIL: ") + entry.question);
@@ -355,7 +354,7 @@ function renderResult(entry, animate) {
   $("#result-fail-badge").hidden = !isFail(entry);
   const fb = $("#result-fail");
   const failed = isFail(entry);
-  fb.textContent = failed ? "Undo FAIL" : "FAIL";
+  fb.textContent = failed ? "Undo FAIL" : "Mark as FAIL";
   fb.classList.toggle("active", failed);
   fb.setAttribute("aria-pressed", String(failed));
   fb.onclick = () => setFail(entry.id);
@@ -1032,8 +1031,6 @@ function renderDataSummary() {
 // ---------- NP & Insights ----------
 let npFilter = "All";
 let pendingNpDelete = null;
-let npVerdictChoice = null;
-let npRankTouched = false;
 
 function importedNp() {
   const imp = state.importedNp || {};
@@ -1177,6 +1174,22 @@ function renderStretches(stats) {
   ul.appendChild(li);
 }
 
+function npChipRow(e) {
+  const chips = npDayChips(e);
+  if (!chips.length) return null;
+  const row = el("div", "np-day-chips");
+  row.setAttribute("role", "list");
+  row.setAttribute("aria-label", "Day at a glance");
+  for (const c of chips) {
+    const prefix = c.kind === "good" ? "+ " : c.kind === "bad" ? "- " : "";
+    const chip = el("span", "np-day-chip " + c.kind, prefix + c.text);
+    chip.setAttribute("role", "listitem");
+    if (c.kind !== "neutral") chip.setAttribute("aria-label", (c.kind === "good" ? "Good: " : "Bad: ") + c.text);
+    row.appendChild(chip);
+  }
+  return row;
+}
+
 function renderUpDays(entries) {
   const box = $("#np-up-days");
   box.replaceChildren();
@@ -1192,6 +1205,8 @@ function renderUpDays(entries) {
     sum.appendChild(el("span", "v-up", rankShift(e)));
     det.appendChild(sum);
     const body = el("div", "body");
+    const chips = npChipRow(e);
+    if (chips) body.appendChild(chips);
     body.appendChild(el("div", "", e.summary || "No summary recorded in the log."));
     if (e.lever) body.appendChild(el("div", "lever muted", "Lever set for the next day: " + e.lever));
     if (e.note) body.appendChild(el("div", "muted small", e.note));
@@ -1392,6 +1407,8 @@ function renderNpHistory(entries) {
     if (e.summary) sum.appendChild(el("span", "np-snip", e.summary));
     det.appendChild(sum);
     const body = el("div", "body");
+    const chips = npChipRow(e);
+    if (chips) body.appendChild(chips);
     body.appendChild(el("div", "", e.summary || "No summary recorded in the log."));
     if (e.lever) body.appendChild(el("div", "muted", "Lever set for the next day: " + e.lever));
     if (e.note) body.appendChild(el("div", "muted small", e.note));
@@ -1412,62 +1429,6 @@ for (const b of document.querySelectorAll(".pill")) {
     renderNpHistory(npEntries());
   });
 }
-
-// Log NP close form
-function todayLisbon() {
-  return lisbonParts(new Date()).lisbonDate;
-}
-
-function rankBeforeFor(date) {
-  const entries = npEntries().filter((e) => e.date < date && e.rankAfter);
-  return entries.length ? entries[entries.length - 1].rankAfter : null;
-}
-
-function updateRankHint() {
-  const date = $("#np-date").value;
-  const before = date ? rankBeforeFor(date) : null;
-  const auto = before && npVerdictChoice ? stepRank(before, npVerdictChoice) : null;
-  if (!$("#np-rank-after").value || !npRankTouched) $("#np-rank-after").value = auto || "";
-  $("#np-rank-hint").textContent = before
-    ? "Previous rank " + before + ". UP adds 1, HOLD keeps it, DOWN subtracts 1 (never below I). You can edit the rank."
-    : "No earlier rank found. Enter the rank after this close.";
-}
-
-for (const b of document.querySelectorAll(".vbtn")) {
-  b.addEventListener("click", () => {
-    npVerdictChoice = b.dataset.verdict;
-    for (const o of document.querySelectorAll(".vbtn")) o.setAttribute("aria-pressed", String(o === b));
-    npRankTouched = false;
-    updateRankHint();
-  });
-}
-$("#np-date").addEventListener("change", () => { npRankTouched = false; updateRankHint(); });
-$("#np-rank-after").addEventListener("input", () => { npRankTouched = true; });
-$("#log-close").addEventListener("toggle", () => {
-  if ($("#log-close").open && !$("#np-date").value) $("#np-date").value = todayLisbon();
-  updateRankHint();
-});
-
-$("#np-form").addEventListener("submit", (e) => {
-  e.preventDefault();
-  const status = $("#np-form-status");
-  const date = $("#np-date").value;
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) { status.textContent = "Pick a date."; return; }
-  if (!npVerdictChoice) { status.textContent = "Choose UP, HOLD or DOWN."; return; }
-  const rank = $("#np-rank-after").value.trim().toUpperCase();
-  if (!romanToInt(rank)) { status.textContent = "Rank must be a Roman numeral, for example XII."; return; }
-  const existing = npEntries().find((x) => x.date === date);
-  if (existing && !confirm(date + " already has a close (" + existing.verdict + ", " + existing.rankAfter + ", " + (existing.source === "local" ? "logged here" : "from the log") + "). Replace it with this one?")) return;
-  state.npCloses = (state.npCloses || []).filter((c) => c.date !== date);
-  state.npCloses.push({ id: newId(), date, verdict: npVerdictChoice, rankAfter: rank, note: $("#np-note").value.trim(), updatedAt: new Date().toISOString() });
-  save();
-  status.textContent = "Saved " + date + ": " + npVerdictChoice + ", " + rank + ".";
-  $("#np-note").value = "";
-  npVerdictChoice = null;
-  npRankTouched = false;
-  for (const o of document.querySelectorAll(".vbtn")) o.setAttribute("aria-pressed", "false");
-  renderNp();
-});
 
 function renderNp() {
   if (!state.npCloses) state.npCloses = [];

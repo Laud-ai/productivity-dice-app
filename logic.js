@@ -374,6 +374,8 @@ export function normalizeNpCloses(arr) {
       rankAfter: romanToInt(c.rankAfter) ? c.rankAfter : null,
       note: String(c.note ?? "").trim(),
       updatedAt: validIso(c.updatedAt),
+      ...(Array.isArray(c.good) ? { good: npTagList(c.good) } : {}),
+      ...(Array.isArray(c.bad) ? { bad: npTagList(c.bad) } : {}),
     }));
 }
 
@@ -394,6 +396,8 @@ export function mergeNpEntries(seedEntries, localCloses) {
       source: "local",
       id: c.id,
       manualRank: !!c.rankAfter,
+      ...(Array.isArray(c.good) ? { good: c.good } : {}),
+      ...(Array.isArray(c.bad) ? { bad: c.bad } : {}),
     });
   }
   const sorted = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
@@ -742,6 +746,8 @@ export function normalizeImportedNp(raw) {
         summary: String(e.summary ?? "").trim(),
         lever: String(e.lever ?? "").trim(),
         note: String(e.note ?? "").trim(),
+        ...(Array.isArray(e.good) ? { good: npTagList(e.good) } : {}),
+        ...(Array.isArray(e.bad) ? { bad: npTagList(e.bad) } : {}),
       });
     }
     out.entries = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
@@ -1664,4 +1670,73 @@ export function notesBaseMap(doc) {
   const out = {};
   for (const n of normalizeNotesDoc(doc).notes) out[n.id] = n.text;
   return out;
+}
+
+// ---- NP day: at-a-glance chips ----
+function npTagList(v) {
+  return Array.isArray(v) ? v.filter((x) => typeof x === "string" && x.trim()).map((x) => x.trim()) : [];
+}
+
+function npShortChip(text, max = 44) {
+  if (text.length <= max) return text;
+  let cut = text.slice(0, max - 3);
+  const space = cut.lastIndexOf(" ");
+  if (space > max / 2) cut = cut.slice(0, space);
+  return cut.trimEnd() + "...";
+}
+
+// Split outside parentheses, keeping decimals and clock times intact.
+export function splitNpDayText(text) {
+  const s = String(text ?? "");
+  const parts = [];
+  let depth = 0;
+  let buf = "";
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === "(") depth++;
+    else if (ch === ")") depth = Math.max(0, depth - 1);
+    const sentenceEnd = (ch === "." || ch === "!" || ch === "?") && (i === s.length - 1 || /\s/.test(s[i + 1]));
+    if (depth === 0 && (ch === ";" || ch === "," || ch === "\n" || sentenceEnd)) {
+      parts.push(buf);
+      buf = "";
+    } else buf += ch;
+  }
+  parts.push(buf);
+  return parts
+    .map((p) => p.replace(/\([^()]*\)/g, "").replace(/\s+/g, " ").replace(/^[\s\-:]+|[\s\-:]+$/g, "").replace(/^(and|then|also|but)\s+/i, "").trim())
+    .filter(Boolean);
+}
+
+export function npDayChips(e) {
+  if (!e) return [];
+  if (Array.isArray(e.good) || Array.isArray(e.bad)) {
+    return [
+      ...npTagList(e.good).map((text) => ({ text, kind: "good" })),
+      ...npTagList(e.bad).map((text) => ({ text, kind: "bad" })),
+    ];
+  }
+  const source = e.summary || e.note || e.lever || "";
+  const onlyPlan = !e.summary && !e.note;
+  const unique = [...new Set(splitNpDayText(source))];
+  const chips = unique.slice(0, 8).map((part) => {
+    let kind = "neutral";
+    if (!onlyPlan) {
+      const lower = part.toLowerCase();
+      const cut = /^cut:\s*/.test(lower);
+      const leadingNo = /^no\s+/.test(lower);
+      const negated = /\b(no|not|never|without|didn't|couldn't|wasn't|isn't|don't|won't|almost|tried|try|tomorrow|planned|might|if|will)\b/.test(lower);
+      const bad = /\b(drift(?:ed|ing)?|distract(?:ed|ion|ions)|fail(?:ed|s)?|skip(?:ped|ping)?|miss(?:ed)?|procrastinat\w*|forgot\w*|untouched|unsent|late bed|slept late)\b/.test(lower);
+      const good = /\b(done|finished|finish|completed|achieved|read|wrote|cleaned|showered|followed|obeyed|recovered|pushed through|workout|worked out|productive|helped|went well|made progress|sent)\b/.test(lower);
+      if (cut) kind = "bad";
+      else if (leadingNo) kind = /^no\s+(drift|distractions?|problems?|issues?|fails?|caffeine)\b/.test(lower) ? "neutral" : "bad";
+      else if (!negated) {
+        if (bad && !good) kind = "bad";
+        else if (good && !bad) kind = "good";
+      }
+    }
+    const text = part.replace(/^cut:\s*/i, "") || part;
+    return { text: npShortChip(text), kind };
+  });
+  if (unique.length > 8) chips.push({ text: "+" + (unique.length - 8) + " more", kind: "neutral" });
+  return chips;
 }
