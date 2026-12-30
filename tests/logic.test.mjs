@@ -1273,3 +1273,41 @@ test("existing phone-logged NP closes survive storage, backup, sync and history 
   const history = L.mergeNpEntries([{ date: "2026-01-01", verdict: "UP", summary: "Sample imported day" }], merged.npCloses);
   assert.deepEqual(history.map((e) => e.summary), ["Sample imported day", "Sample local close"]);
 });
+
+test("legacy rolls and saved templates containing side branches still load, back up and sync", async () => {
+  const L = await import("./../logic.js");
+  const t = "2026-01-05T10:00:00.000Z";
+  const root = L.makeRoll("Sample root?", 4, new Date(t), "legacy-root");
+  const lower = L.placeInTree(L.makeRoll("Sample lower?", 5, new Date("2026-01-05T10:01:00.000Z"), "legacy-lower"), "child", root);
+  const side = L.placeInTree(L.makeRoll("Sample side?", 3, new Date("2026-01-05T10:02:00.000Z"), "legacy-side"), "sibling", lower);
+  const legacy = {
+    rolls: [side, lower, root],
+    lists: [],
+    savedTrees: [{
+      id: "legacy-template", name: "Sample template", createdAt: t,
+      questions: [
+        { text: "Sample root?", mode: "question", depth: 0, branchType: "root" },
+        { text: "Sample lower?", mode: "question", depth: 1, branchType: "child" },
+        { text: "Sample side?", mode: "question", depth: 1, branchType: "sibling" },
+      ],
+    }],
+  };
+  const loaded = L.normalizeState(JSON.parse(JSON.stringify(legacy)));
+  const restored = L.applyBackupImport(L.emptyState(), JSON.parse(JSON.stringify(L.exportJsonPayload(loaded))));
+  const synced = L.mergeSyncState(L.emptyState(), L.toSyncDoc(restored));
+  for (const s of [loaded, restored, synced]) {
+    const kept = s.rolls.find((r) => r.id === "legacy-side");
+    assert.equal(kept.branchType, "sibling");
+    assert.equal(kept.treeId, "legacy-root");
+    assert.equal(kept.parentId, "legacy-root");
+    assert.equal(s.savedTrees[0].questions[2].branchType, "sibling");
+    const trees = L.buildChoiceTrees(s.rolls);
+    assert.equal(trees.length, 1);
+    assert.equal(trees[0].nodes.length, 3);
+    assert.ok(trees[0].nodes.some((n) => n.roll.id === "legacy-side"));
+  }
+  assert.ok(L.exportMarkdown(synced).includes("[side branch] Sample side?"));
+  const html = readFileSync(join(ROOT, "index.html"), "utf8");
+  assert.ok(!html.includes('data-branch="sibling"'));
+  assert.ok(html.includes('data-branch="root"') && html.includes('data-branch="child"'));
+});

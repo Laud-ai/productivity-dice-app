@@ -227,7 +227,7 @@ function fillBranchTargets() {
 }
 
 function setBranch(mode, targetId) {
-  branchMode = ["child", "sibling"].includes(mode) ? mode : "root";
+  branchMode = mode === "child" ? "child" : "root";
   if (targetId) branchTargetId = targetId;
   for (const b of document.querySelectorAll("#branch-switch .seg")) {
     const on = b.dataset.branch === branchMode;
@@ -238,7 +238,7 @@ function setBranch(mode, targetId) {
   wrap.hidden = branchMode === "root";
   if (branchMode !== "root") {
     fillBranchTargets();
-    $("#branch-target-label").textContent = branchMode === "child" ? "Lower branch of" : "Side branch of";
+    $("#branch-target-label").textContent = "Lower branch of";
   }
 }
 
@@ -439,11 +439,7 @@ function rollNode(n) {
   lower.type = "button";
   lower.setAttribute("aria-label", "Lower branch of: " + r.question);
   lower.addEventListener("click", () => startBranch(r.id, "child"));
-  const side = el("button", "btn small-btn", "+ Side");
-  side.type = "button";
-  side.setAttribute("aria-label", "Side branch of: " + r.question);
-  side.addEventListener("click", () => startBranch(r.id, "sibling"));
-  acts.append(lower, side, failButton(r));
+  acts.append(lower, failButton(r));
   li.appendChild(acts);
   return li;
 }
